@@ -369,8 +369,10 @@ static Str capnames[] = {
     "fork.cwd",        // fork {cwd}: a fork that works in another folder,
                        // moved_from on its session record, notices of
                        // kind "moved"
-    "endpoint.auth",   // endpoint kinds responses and chatgpt; endpoint.auth
-                       // and endpoint.logout, a chatgpt endpoint signed in
+    "endpoint.auth",   // endpoint kinds responses, chatgpt and claude;
+                       // endpoint.auth
+                       // and endpoint.logout, a chatgpt or claude endpoint
+                       // signed in
                        // to (finished by mcp.code {endpoint:1}) and out,
                        // and models' signedin, email and plan; the session
                        // state "auth"

@@ -737,8 +737,10 @@ static i32 climain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs, b32 
 //   prospero mcp logout NAME     forget its tokens
 //   prospero endpoint auth NAME  sign in to ChatGPT for an endpoint of
 //                                kind chatgpt, through a browser, or to
-//                                GitHub Copilot for one of kind copilot,
-//                                with a code entered in any browser
+//                                Claude for one of kind claude, through
+//                                a browser on this machine, or to GitHub
+//                                Copilot for one of kind copilot, with a
+//                                code entered in any browser
 //   prospero endpoint logout NAME  forget its tokens
 //   prospero approve             what waits for approval: credentials for
 //                                urls of web includes (see "Approvals")
@@ -1160,11 +1162,18 @@ static i32 mcpmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
         Str   uri  = ep || !own ? Str{} : trim(cfgget(cfg, "mcp", name, "redirect_uri", 0));
         Url   at   = loopbackuri(uri);
         i32   port = at.ok ? at.port : 0;
-        Str   back = ep ? chatgptloopback(os, &a, c.out, MCPCLI_LOOP, 0) : Str{};
+        Str   kind = ep ? trim(cfgget(cfg, "endpoint", name, "kind", 0)) : Str{};
+        Str   back = !ep ? Str{} :
+                     kind=="claude" ? claudeloopback(os, &a, c.out, MCPCLI_LOOP, 0)
+                                    : chatgptloopback(os, &a, c.out, MCPCLI_LOOP, 0);
         if (ep && !back.len) {
-            os_print(os, 2, "prospero: cannot listen on the loopback at port 1455 or 1457, "
-                            "where ChatGPT's sign-in comes back: is another sign-in "
-                            "waiting there?\n");
+            Str why = kind=="claude"
+                ? Str("prospero: cannot listen on the loopback at port 54545, where "
+                      "Claude's sign-in comes back: is another sign-in waiting there?\n")
+                : Str("prospero: cannot listen on the loopback at port 1455 or 1457, "
+                      "where ChatGPT's sign-in comes back: is another sign-in "
+                      "waiting there?\n");
+            os_print(os, 2, why);
             return 1;
         } else if (ep) {
             // Listening already
@@ -1206,7 +1215,9 @@ static i32 mcpmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
             os_print(os, 2, finish(&out));
             code = 1;
         } else {
-            print(&out, ep ? Str("To sign in to ChatGPT for endpoint ") : Str("To sign in to "));
+            print(&out, "To sign in to ");
+            print(&out, ep ? (kind=="claude" ? Str("Claude") : Str("ChatGPT")) : Str(""));
+            print(&out, ep ? Str(" for endpoint ") : Str(""));
             print(&out, name);
             print(&out, ", visit this in a browser on this machine:\n\n  ");
             print(&out, url);

@@ -199,6 +199,30 @@ as, or of the request's `Copilot-Integration-Id`. `integration_id` in
 the endpoint's section sends that header, naming the product, likewise
 at your own risk. Prospero sends none of its own.
 
+`kind = claude` is Claude Pro or Max, billed to that plan rather than
+by the token, at Anthropic's Messages API. It takes no key either: Sign
+in, or `prospero endpoint auth NAME`, opens Claude's page in a browser
+on the machine that runs the engine, which comes back to this computer
+at `localhost:54545`, as the Claude Code CLI's own sign-in does. The
+tokens are kept as ChatGPT's are, refreshed as they expire, and
+forgotten by Sign out or `prospero endpoint logout NAME`. Its URL is
+filled in:
+
+    [endpoint claude]
+    kind = claude
+    url = https://api.anthropic.com
+
+Prospero signs in as Claude Code, with its public OAuth client, and its
+requests carry that client's identity: the identity system prompt
+first, and Claude Code's headers. Anthropic takes a subscription's
+token for nothing else. That is a deliberate imitation of another
+client, on the same order as `client_id` below: whether it is within
+Anthropic's terms is yours to weigh, and the account is yours. The
+models are those the plan includes, such as `claude-sonnet-5`. A grant
+lasts about a month before it must be renewed by signing in again, as
+Claude Code's does; a month after the sign-in, the refresh is refused
+and the page says to sign in.
+
 `kind = builtin` is the built-in model, Gemma 4 E2B, which Prospero's
 desktop window runs itself, on this computer's processor. It has no
 URL, and no key:

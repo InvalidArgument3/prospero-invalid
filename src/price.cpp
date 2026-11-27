@@ -157,7 +157,7 @@ static Price pricefor(Arena scratch, Price *cfg, i32 kind, Str answered, Str ask
     } else if (kind == EP_BUILTIN) {
         r.how = PRICE_SET;  // free
         return r;
-    } else if (kind==EP_CHATGPT || kind==EP_COPILOT) {
+    } else if (kind==EP_CHATGPT || kind==EP_COPILOT || kind==EP_CLAUDE) {
         return r;  // billed to a plan, not by the token
     }
     PriceRow const *row = answered.len ? pricerow(scratch, answered) : 0;

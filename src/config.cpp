@@ -292,13 +292,15 @@ static CfgKey cfgschema[] = {
      "default none, the usual session"},
 
     {"endpoint", "kind", CFG_ENUM, "openai", {},
-     "openai anthropic responses chatgpt copilot builtin",
+     "openai anthropic responses chatgpt copilot claude builtin",
      "endpoint", "The API it speaks: openai (Chat Completions), anthropic "
      "(Messages), responses (OpenAI's Responses), chatgpt (Responses at "
      "ChatGPT, signed in with a ChatGPT account instead of a key), "
      "copilot (GitHub Copilot, signed in with a GitHub account, each model "
-     "in the format it takes), or builtin (the built-in model, Gemma 4 "
-     "E2B, which Prospero's window runs on this computer, with no url)"},
+     "in the format it takes), claude (Messages at Anthropic, signed in to "
+     "a Claude Pro or Max plan instead of a key), or builtin (the built-in "
+     "model, Gemma 4 E2B, which Prospero's window runs on this computer, "
+     "with no url)"},
     {"endpoint", "url", CFG_URL, "", {}, {}, "endpoint",
      "Base URL: chat requests go to URL/v1/chat/completions, for kind "
      "anthropic to URL/v1/messages, for responses and chatgpt to "
@@ -307,13 +309,14 @@ static CfgKey cfgschema[] = {
      "copilot, under URL with no /v1 added"},
     {"endpoint", "key", CFG_SECRET, "", {}, {}, "endpoint",
      "API key sent as a bearer token, or as x-api-key for kind anthropic, "
-     "as env:NAME, or file:PATH to read it from a file; kinds chatgpt and "
-     "copilot sign in instead"},
+     "as env:NAME, or file:PATH to read it from a file; kinds chatgpt, "
+     "copilot and claude sign in instead"},
     {"endpoint", "client_id", CFG_STRING, "", {}, {}, "endpoint",
-     "Signing in, for kinds chatgpt and copilot: the OAuth client to sign "
-     "in as, by default the Codex CLI's for chatgpt, and Prospero's own "
-     "GitHub app for copilot, which GitHub gives only its older models. "
-     "Another client's id is used at your own risk"},
+     "Signing in, for kinds chatgpt, copilot and claude: the OAuth client "
+     "to sign in as, by default the Codex CLI's for chatgpt, Prospero's "
+     "own GitHub app for copilot, which GitHub gives only its older "
+     "models, and Claude Code's for claude. Another client's id is used at "
+     "your own risk"},
     {"endpoint", "integration_id", CFG_STRING, "", {}, {}, "endpoint",
      "For kind copilot: the Copilot-Integration-Id to send, the product "
      "GitHub then takes the requests for and gives the models of. By "

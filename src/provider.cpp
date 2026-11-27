@@ -106,11 +106,13 @@ enum : i32 {
     EP_RESPONSES,  // Responses (responses.cpp)
     EP_CHATGPT,    // Responses at ChatGPT's Codex backend, signed in
     EP_COPILOT,    // GitHub Copilot, signed in: each model's own format
+    EP_CLAUDE,     // Messages at Anthropic, signed in to Claude Pro/Max
     EP_BUILTIN,    // the built-in model, which the desktop window runs
 };
 
 static Str const epkinds[] = {
-    "openai", "anthropic", "responses", "chatgpt", "copilot", "builtin",
+    "openai", "anthropic", "responses", "chatgpt", "copilot", "claude",
+    "builtin",
 };
 
 // A kind by its name, openai if unknown.
@@ -138,20 +140,39 @@ static b32 epresponses(i32 kind)
 // Whether a kind's endpoint is signed in to, with no key.
 static b32 epsigned(i32 kind)
 {
-    return kind==EP_CHATGPT || kind==EP_COPILOT;
+    return kind==EP_CHATGPT || kind==EP_COPILOT || kind==EP_CLAUDE;
+}
+
+// The format a kind's requests take: its own, but a signed-in Claude
+// endpoint's, which are Messages, and Copilot's, each model's own,
+// learned as it is used.
+static i32 epwire(i32 kind)
+{
+    return kind==EP_CLAUDE ? EP_ANTHROPIC :
+           kind==EP_COPILOT ? EP_OPENAI : kind;
 }
 
 // The service a signed-in kind signs in to, for messages.
 static Str epservice(i32 kind)
 {
-    return kind==EP_COPILOT ? Str("GitHub Copilot") : Str("ChatGPT");
+    return kind==EP_COPILOT ? Str("GitHub Copilot") :
+           kind==EP_CLAUDE  ? Str("Claude") : Str("ChatGPT");
 }
+
+// The identity system prompt an Anthropic subscription's token is
+// taken with, as Claude Code sends it. Nothing else will do: the token
+// is refused without it, so the kind claude requests carry it
+// (anthropic.cpp, anencode).
+static Str const claudesystem = "You are Claude Code, Anthropic's official "
+                                "CLI for Claude.";
+// The betas that identity's requests carry: Claude Code's, and OAuth's
+static Str const claudebeta = "claude-code-20250219,oauth-2025-04-20";
 
 // A model call's path under the API root.
 static Str eppath(i32 kind)
 {
-    return kind==EP_ANTHROPIC ? Str("messages") :
-           epresponses(kind)  ? Str("responses") : Str("chat/completions");
+    return kind==EP_ANTHROPIC || kind==EP_CLAUDE ? Str("messages") :
+           epresponses(kind) ? Str("responses") : Str("chat/completions");
 }
 
 // Its model listing's path: Anthropic's comes in pages, of at most 1000
@@ -159,8 +180,8 @@ static Str eppath(i32 kind)
 // may use.
 static Str eplistpath(i32 kind)
 {
-    return kind==EP_ANTHROPIC ? Str("models?limit=1000") :
-           kind==EP_CHATGPT   ? Str("models?client_version=1.0.0") : Str("models");
+    return kind==EP_ANTHROPIC || kind==EP_CLAUDE ? Str("models?limit=1000") :
+           kind==EP_CHATGPT ? Str("models?client_version=1.0.0") : Str("models");
 }
 
 // The URL of a kind's own service, which Settings fills in, or null for
@@ -168,7 +189,8 @@ static Str eplistpath(i32 kind)
 static Str epkindurl(i32 kind)
 {
     switch (kind) {
-    case EP_ANTHROPIC: return "https://api.anthropic.com";
+    case EP_ANTHROPIC:
+    case EP_CLAUDE:    return "https://api.anthropic.com";
     case EP_RESPONSES: return "https://api.openai.com/v1";
     case EP_CHATGPT:   return "https://chatgpt.com/backend-api/codex/responses";
     case EP_COPILOT:   return "https://api.githubcopilot.com";
@@ -709,6 +731,8 @@ struct ChatReq {
     Slice<ToolAdd> adds;
     b32            inlineok;
     b32            inlined;
+    b32            oauth;    // Anthropic: a subscription's token, whose
+                             // requests must wear Claude Code's identity
     i64        thinkfrom;  // reasoning of messages older than this seq
                            // is not sent back (Anthropic: compaction
                            // changed what it was bound to)

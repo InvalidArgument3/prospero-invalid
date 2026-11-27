@@ -436,7 +436,7 @@ struct GuiEndpoint {
     b32        ok;
     Str        err;     // why not, if not
     Slice<Str> models;  // ids, as listed
-    b32        signedin;  // kinds chatgpt and copilot: signed in, as whom
+    b32        signedin;  // kinds chatgpt, copilot and claude: signed in, as whom
     Str        email;     // (ChatGPT's)
     Str        login;     // (GitHub's)
     Str        plan;
@@ -3429,12 +3429,14 @@ static Str cfgepkind(Gui *g, Str name)
 // A chatgpt or copilot endpoint's sign-in, as its page puts it (and the
 // checklist reads it), as the main host's engine lists it, with its
 // dot's color.
-static Str epstatus(Gui *g, Arena *a, Str name, u32 *dot, b32 copilot)
+static Str epstatus(Gui *g, Arena *a, Str name, u32 *dot, Str kind)
 {
     GuiHost     *h   = g->main;
-    b32          can = h && hostcan(h, copilot ? Str("endpoint.copilot") : Str("endpoint.auth"));
+    b32          cp  = kind=="copilot";
+    b32          can = h && hostcan(h, cp ? Str("endpoint.copilot") : Str("endpoint.auth"));
     GuiEndpoint *ep  = 0;
-    Str          svc = copilot ? Str("GitHub Copilot") : Str("ChatGPT");
+    Str          svc = cp ? Str("GitHub Copilot") :
+                       kind=="claude" ? Str("Claude") : Str("ChatGPT");
     for (iz i = 0; can && i < h->eps.len; i++) {
         ep = h->eps[i].name==name ? &h->eps[i] : ep;
     }
@@ -3531,21 +3533,29 @@ static void mcpbrowse(Gui *g, Arena scratch, Str url)
 }
 
 // Sign in to ChatGPT for an endpoint (endpoint.auth), as to a server,
-// but at the redirect ChatGPT takes.
-// Or to GitHub Copilot (device), with no loopback: the engine replies
-// with a code to enter at GitHub's page (onmcpauth).
-static void epsignin(Gui *g, Str name, b32 device)
+// but at the redirect ChatGPT takes. Or to Claude (claude), at Claude
+// Code's loopback. Or to GitHub Copilot (device), with no loopback: the
+// engine replies with a code to enter at GitHub's page (onmcpauth).
+static void epsignin(Gui *g, Str name, Str kind)
 {
     if (g->mcpname.len) {
         return;
     }
+    b32   device   = kind == "copilot";
+    b32   claude   = kind == "claude";
     Arena a        = newarena(g->cmdr);
     u64   back     = ++g->mcpback;
-    Str   redirect = device ? Str{} : chatgptloopback(g->os, &a, g->tasks, TASK_MCPBACK, back);
+    Str   redirect = device ? Str{} :
+                     claude ? claudeloopback(g->os, &a, g->tasks, TASK_MCPBACK, back)
+                            : chatgptloopback(g->os, &a, g->tasks, TASK_MCPBACK, back);
     if (!device && !redirect.len) {
-        mcpsay(g, name, "Cannot listen on this computer's loopback at port 1455 or "
-                        "1457, where ChatGPT's sign-in comes back: is another "
-                        "sign-in, the Codex CLI's perhaps, waiting there?", 1);
+        mcpsay(g, name, claude
+            ? "Cannot listen on this computer's loopback at port 54545, where "
+              "Claude's sign-in comes back: is another sign-in, the Claude "
+              "Code CLI's perhaps, waiting there?"
+            : "Cannot listen on this computer's loopback at port 1455 or "
+              "1457, where ChatGPT's sign-in comes back: is another "
+              "sign-in, the Codex CLI's perhaps, waiting there?", 1);
         return;
     }
     Buf   b(&a, 256);
@@ -27095,8 +27105,8 @@ static b32 drivewaitdone(Gui *g)
         b32 named = contains(t, "|");
         Str name = named ? cut(t, '|').head : Str("gpt");
         Str want = named ? cut(t, '|').tail : t;
-        b32 copilot = cfgepkind(g, name)=="copilot";
-        return startswith(epstatus(g, &g->frame, name, &dot, copilot), want);
+        Str kind = cfgepkind(g, name);
+        return startswith(epstatus(g, &g->frame, name, &dot, kind), want);
     }
     case W_EPSIGNED: {
         Str t    = g->ops[g->drivepc-1].text;

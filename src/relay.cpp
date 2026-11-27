@@ -1266,6 +1266,9 @@ static void relaysend(Engine *e, Arena scratch, RelayServe *v)
     }
     Str url  = startswith(path, "v1/") ? apiurl(&scratch, v->ep.url, cuthead(path, 3))
                                        : rooturl(&scratch, v->ep.url, path);
+    if (v->ep.kind == EP_CLAUDE && find(path, "?") < 0) {
+        url = concat(&scratch, url, "?beta=true");
+    }
     if (v->ep.kind == EP_COPILOT) {
         // Copilot's API has no /v1/, but for its Messages
         Str p      = cut(path, '?').head;
@@ -1277,10 +1280,14 @@ static void relaysend(Engine *e, Arena scratch, RelayServe *v)
     r.method    = v->method;
     r.url       = url;
     r.headers   = authheaders(&scratch, &v->ep, v->accept,
-                              v->ep.kind==EP_ANTHROPIC ? v->beta : Str{});
+                              v->ep.kind==EP_CLAUDE ? claudebeta :
+                              v->ep.wire==EP_ANTHROPIC ? v->beta : Str{});
     if (v->ep.kind == EP_CHATGPT) {
         r.headers = concat(&scratch, r.headers,
                            chatgptheaders(e, &scratch, &v->ep, v->session, 0));
+    } else if (v->ep.kind == EP_CLAUDE) {
+        r.headers = concat(&scratch, r.headers,
+                           claudeheaders(e, &scratch, &v->ep, v->session, 0));
     } else if (v->ep.kind == EP_COPILOT) {
         r.headers = concat(&scratch, r.headers,
                            copilotheaders(e, &scratch, &v->ep, v->session, v->hint));

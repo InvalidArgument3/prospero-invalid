@@ -2299,7 +2299,11 @@ static Str authheaders(Arena *a, Endpoint *ep, Str accept, Str beta = {})
     print(&b, "Content-Type: application/json\r\n");
     print(&b, "Accept: ");
     print(&b, accept);
-    print(&b, "\r\nUser-Agent: prospero/" PROSPERO_VERSION "\r\n");
+    print(&b, "\r\n");
+    if (ep->kind != EP_CLAUDE) {
+        // A claude endpoint's names Claude Code instead (claudeheaders)
+        print(&b, "User-Agent: prospero/" PROSPERO_VERSION "\r\n");
+    }
     if (ep->wire == EP_ANTHROPIC) {
         print(&b, "anthropic-version: ");
         print(&b, anversion);
@@ -2336,11 +2340,13 @@ static Str epurl(Arena *a, Endpoint *ep, Str name)
     return apiurl(a, ep->url, name);
 }
 
-// The URL of a model call at an endpoint, in its format.
+// The URL of a model call at an endpoint, in its format. A Claude
+// subscription's requests say beta, as Claude Code's do.
 static Str callurl(Arena *a, Endpoint *ep)
 {
     b32 cp = ep->kind==EP_COPILOT && !ep->relay.len;
-    return epurl(a, ep, cp ? copilotpath(ep->wire) : eppath(ep->wire));
+    Str u  = epurl(a, ep, cp ? copilotpath(ep->wire) : eppath(ep->wire));
+    return ep->kind==EP_CLAUDE && !ep->relay.len ? concat(a, u, "?beta=true") : u;
 }
 
 // What to check when a server refuses the key, to follow its error: the
@@ -2770,6 +2776,7 @@ static void stopreq(Session *s)
 }
 
 static Str chatgptheaders(Engine *, Arena *, Endpoint *, Str sid, u64 *sent);
+static Str claudeheaders(Engine *, Arena *, Endpoint *, Str sid, u64 *sent);
 static Str epsigninmsg(Arena *, Str name);
 static b32 authgate(Session *, Arena, Endpoint *);
 
@@ -2817,6 +2824,9 @@ static b32 startreq(Session *s, Arena scratch, Endpoint *ep, Str method,
     r.headers   = authheaders(&scratch, ep, accept, beta);
     if (ep->kind==EP_CHATGPT && !ep->relay.len) {
         Str more  = chatgptheaders(e, &scratch, ep, s->sid, &s->authsent);
+        r.headers = concat(&scratch, r.headers, more);
+    } else if (ep->kind==EP_CLAUDE && !ep->relay.len) {
+        Str more  = claudeheaders(e, &scratch, ep, s->sid, &s->authsent);
         r.headers = concat(&scratch, r.headers, more);
     } else if (ep->kind==EP_COPILOT && !ep->relay.len) {
         Str more  = copilotheaders(e, &scratch, ep, s->sid, cphint(s));
@@ -3041,6 +3051,7 @@ static void sendchat(Session *s, Arena scratch)
     req.base      = s->toolsbase;
     req.adds      = s->tooladds;
     req.inlineok  = inlineok(s, &s->ep, &mc);
+    req.oauth     = s->ep.kind==EP_CLAUDE;
     s->reqseq     = s->log.seq;
     i32 wire      = s->ep.wire;
     Str body      = wire==EP_ANTHROPIC ? anencode(&s->attempt, scratch, &req) :
@@ -3048,7 +3059,8 @@ static void sendchat(Session *s, Arena scratch)
                                                   s->ep.kind==EP_CHATGPT)
                                        : encodechat(&s->attempt, scratch, &req);
     Str url       = callurl(&scratch, &s->ep);
-    Str beta      = req.inlined ? anbeta : Str{};
+    Str beta      = s->ep.kind==EP_CLAUDE ? claudebeta :
+                    req.inlined ? anbeta : Str{};
     s->inlined    = req.inlined ? clone(&s->attempt, mc.name) : Str{};
 
     if (!startreq(s, scratch, &s->ep, "POST", url, body, "text/event-stream", 0, 1, beta)) {
@@ -4175,14 +4187,16 @@ static void ondone(Session *s, Arena scratch, i32 err, Str text)
         }
         Endpoint *rep = reqep(s);
         b32       cgp = rep->kind==EP_CHATGPT;
-        if (cgp && !rep->relay.len && s->status==401 && !s->authretried) {
+        if ((cgp || rep->kind==EP_CLAUDE) && !rep->relay.len && s->status==401 &&
+                !s->authretried) {
             // Refused: refreshed, once a turn, and sent again at no cost
             s->authretried = 1;
             s->authstale   = s->authsent;
             stopreq(s);
             s->part = 0;
-            retryevent(s, scratch, RETRY_QUICK, CLASS_TRANSIENT, s->status, 0,
-                       "HTTP 401: ChatGPT refused the access token, so it is refreshed");
+            Str why = concat(&scratch, Str("HTTP 401: "), epservice(rep->kind));
+            why = concat(&scratch, why, " refused the access token, so it is refreshed");
+            retryevent(s, scratch, RETRY_QUICK, CLASS_TRANSIENT, s->status, 0, why);
             request(s, scratch);
             return;
         }
@@ -15061,8 +15075,12 @@ static void mcpauthfail(Engine *e, Arena scratch, McpAuth *x, Str why)
     }
     if (x->ep && x->stage==MCPAUTH_REFRESH) {
         // Refused, the tokens are no good: forgotten, so that the
-        // endpoint shows as signed out
-        b32 refused = x->status==400 || x->status==401;
+        // endpoint shows as signed out. A 400 only if it says the grant
+        // itself is dead (invalid_grant): other 400s, a bad scope for
+        // one, leave the tokens to try again
+        Str body    = Str{x->body.data, x->body.len};
+        b32 refused = x->status==401 ||
+                      (x->status==400 && contains(body, "invalid_grant"));
         if (refused) {
             Str path = mcpauthpath(e, &scratch, x->name, x->resource, 1);
             os_remove(e->os, scratch, path);
@@ -15071,7 +15089,8 @@ static void mcpauthfail(Engine *e, Arena scratch, McpAuth *x, Str why)
         Str again = refused ? epsigninmsg(&scratch, x->name) : Str("try again");
         Str name  = clone(&scratch, x->name);
         Buf b(&scratch, 256 + why.len + again.len);
-        print(&b, "ChatGPT's sign-in could not be refreshed (");
+        print(&b, epservice(x->epkind));
+        print(&b, "'s sign-in could not be refreshed (");
         print(&b, why);
         print(&b, refused ? Str("), so it needs you to sign in again: ") : Str("); "));
         print(&b, again);
@@ -15284,7 +15303,18 @@ static void mcpauthtokens(Engine *e, Arena scratch, McpAuth *x, Json *j)
     t.refresh  = t.refresh.len ? t.refresh : x->refresh;  // kept unless replaced
     i64 in     = jsonint(jsonget(j, "expires_in"), 0);
     t.expires  = in>0 ? os_time(e->os)/1000 + in : 0;
-    if (x->ep) {
+    if (x->ep && x->epkind == EP_CLAUDE) {
+        // Claude's token response names the account, and the
+        // organization whose plan it draws on
+        Json *acct = jsonget(j, "account");
+        Json *org  = jsonget(j, "organization");
+        Str   id   = jsonstr(jsonget(acct, "uuid"));
+        Str   mail = jsonstr(jsonget(acct, "email_address"));
+        Str   name = jsonstr(jsonget(org, "name"));
+        t.account  = id.len ? id : x->account;
+        t.email    = mail.len ? mail : x->email;
+        t.plan     = name.len ? name : x->plan;
+    } else if (x->ep) {
         // The account, from the id_token's claims, else the access
         // token's, else as it was; and when the access token expires
         Str   idt  = jsonstr(jsonget(j, "id_token"));
@@ -15439,7 +15469,8 @@ static McpAuth *mcpauthbyhttp(Engine *e, u64 id)
     return 0;
 }
 
-static McpAuth *mcpauthnew(Engine *e, Arena scratch, Str name, Str url, b32 ep = 0)
+static McpAuth *mcpauthnew(Engine *e, Arena scratch, Str name, Str url, b32 ep = 0,
+                           i32 epk = -1)
 {
     for (McpAuth *x = e->mcpauths; x; x = x->next) {
         if (x->name==name && x->ep==ep) {
@@ -15457,6 +15488,7 @@ static McpAuth *mcpauthnew(Engine *e, Arena scratch, Str name, Str url, b32 ep =
     x->name     = clone(&a, name);
     x->resource = clone(&a, url);
     x->ep       = ep;
+    x->epkind   = epk;
     x->by       = os_ticks(e->os) + 10*60*SEC;
     x->arena    = a;
     x->body     = Buf(&x->arena, 1<<12);
@@ -15624,11 +15656,40 @@ static void cmdmcpcode(Engine *e, Arena scratch, i64 id, Json *j)
         Str why = concat(&scratch, "the server said ", msg);
         mcpauthfail(e, scratch, x, why);
         return;
-    } else if (jsonstr(jsonget(j, "state")) != x->state) {
+    } else if (jsonstr(jsonget(j, "state")) != x->state &&
+               !(x->ep && x->epkind==EP_CLAUDE && !jsonstr(jsonget(j, "state")).len)) {
         mcpauthfail(e, scratch, x, "the browser came back from another sign-in");
         return;
     } else if (!code.len) {
         mcpauthfail(e, scratch, x, "the browser brought back no code");
+        return;
+    }
+    if (x->ep && x->epkind == EP_CLAUDE) {
+        // The page shows "code#state" to paste when it cannot come back
+        // here itself
+        Cut c = cut(code, '#');
+        if (c.ok) {
+            if (c.tail.len && c.tail != x->state) {
+                mcpauthfail(e, scratch, x, "the code came from another sign-in");
+                return;
+            }
+            code = c.head;
+        }
+        Buf     b(&scratch, 512 + code.len + x->client.len + x->redirect.len);
+        JsonOut w = {&b};
+        putobject(&w);
+        putstrkey(&w, "grant_type", "authorization_code");
+        putstrkey(&w, "code", code);
+        putstrkey(&w, "state", x->state);
+        putstrkey(&w, "client_id", x->client);
+        putstrkey(&w, "redirect_uri", x->redirect);
+        putstrkey(&w, "code_verifier", x->verifier);
+        putend(&w);
+        x->stage = MCPAUTH_TOKEN;
+        if (!mcpauthhttp(e, scratch, x, "POST", x->tokenurl,
+                         "application/json", finish(&b))) {
+            mcpauthfail(e, scratch, x, "the token request could not be made");
+        }
         return;
     }
     Buf g(&scratch, 256 + code.len);
@@ -15710,12 +15771,32 @@ static Str epsigninmsg(Arena *a, Str name)
     return finish(&b);
 }
 
+// Claude Code's public OAuth client, as its CLI signs in, and its
+// endpoints. An access token from it is taken only for requests that
+// wear Claude Code's own identity (claudeheaders, anencode), so keep
+// these, and claudesystem, together.
+static Str const claudeclient  = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+static Str const claudeauthz   = "https://claude.ai/oauth/authorize";
+static Str const claudetoken   = "https://api.anthropic.com/v1/oauth/token";
+static Str const clauderefresh = "https://platform.claude.com/v1/oauth/token";
+static Str const claudescope   = "org:create_api_key user:profile "
+                                 "user:inference user:sessions:claude_code "
+                                 "user:mcp_servers user:file_upload";
+// What a refresh asks for: a login's scopes, but org:create_api_key,
+// which only the login itself may carry, and with plugins
+static Str const clauderefscope = "user:profile user:inference "
+                                  "user:sessions:claude_code user:mcp_servers "
+                                  "user:file_upload user:plugins";
+static Str const claudeversion = "2.1.326";
+
 // The OAuth client an endpoint signs in as: [endpoint] client_id, else
-// its kind's own, Prospero's GitHub app or the Codex CLI's.
+// its kind's own, Prospero's GitHub app, the Codex CLI's, or Claude
+// Code's.
 static Str epclient(Engine *e, Endpoint *ep)
 {
     Str c = trim(cfgget(e->cfg, "endpoint", ep->name, "client_id", 0));
-    return c.len ? c : ep->kind==EP_COPILOT ? copilotclient : chatgptclient;
+    return c.len ? c : ep->kind==EP_COPILOT ? copilotclient :
+                    ep->kind==EP_CLAUDE  ? claudeclient : chatgptclient;
 }
 
 static McpAuth *eprefreshing(Engine *e, Str name)
@@ -15755,14 +15836,17 @@ static i32 epauth(Engine *e, Arena *a, Endpoint *ep, u64 stale, Str *why)
         return EPAUTH_WAIT;
     } else if (!t.refresh.len) {
         Str msg = concat(a, "endpoint ", ep->name);
-        msg  = concat(a, msg, "'s ChatGPT sign-in expired: sign in again ");
+        msg  = concat(a, msg, "'s ");
+        msg  = concat(a, msg, epservice(ep->kind));
+        msg  = concat(a, msg, " sign-in expired: sign in again ");
         *why = concat(a, msg, epsigninmsg(a, ep->name));
         return EPAUTH_NONE;
     }
     for (McpAuth *x = e->mcpauths; x; x = x->next) {
         if (x->ep && x->name==ep->name) {
-            *why = "signing in to ChatGPT is under way: finish it in the "
-                   "browser, then try again";
+            *why = concat(a, "signing in to ", epservice(ep->kind));
+            *why = concat(a, *why, " is under way: finish it in the "
+                                    "browser, then try again");
             return EPAUTH_NONE;
         }
     }
@@ -15772,23 +15856,45 @@ static i32 epauth(Engine *e, Arena *a, Endpoint *ep, u64 stale, Str *why)
         return EPAUTH_NONE;
     }
     x->stage    = MCPAUTH_REFRESH;
+    x->epkind   = ep->kind;
     x->by       = os_ticks(e->os) + 60*SEC;
-    x->issuer   = clone(&x->arena, e->chatgptauth);
-    x->tokenurl = clone(&x->arena, concat(a, e->chatgptauth, "/oauth/token"));
     x->client   = clone(&x->arena, epclient(e, ep));
     x->refresh  = clone(&x->arena, t.refresh);
     x->account  = clone(&x->arena, t.account);
     x->email    = clone(&x->arena, t.email);
     x->plan     = clone(&x->arena, t.plan);
-    Str grant   = concat(a, "grant_type=refresh_token&refresh_token=",
-                         pctencode(a, t.refresh));
-    grant = concat(a, grant, "&scope=openid%20profile%20email");
-    Str form    = mcpauthform(a, x, grant);
-    if (!mcpauthhttp(e, *a, x, "POST", x->tokenurl,
-                     "application/x-www-form-urlencoded", form)) {
+    Str form    = {};
+    Str ctype   = {};
+    if (ep->kind == EP_CLAUDE) {
+        // Claude Code's refresh: a JSON body, at the platform's token
+        // endpoint, for the scopes a login carries on with
+        x->issuer   = clone(&x->arena, Str("https://claude.ai"));
+        x->tokenurl = clone(&x->arena, clauderefresh);
+        Buf     b(&x->arena, 512 + t.refresh.len);
+        JsonOut w = {&b};
+        putobject(&w);
+        putstrkey(&w, "grant_type", "refresh_token");
+        putstrkey(&w, "refresh_token", t.refresh);
+        putstrkey(&w, "client_id", x->client);
+        putstrkey(&w, "scope", clauderefscope);
+        putend(&w);
+        form  = finish(&b);
+        ctype = "application/json";
+    } else {
+        x->issuer   = clone(&x->arena, e->chatgptauth);
+        x->tokenurl = clone(&x->arena, concat(a, e->chatgptauth, "/oauth/token"));
+        Str grant   = concat(a, "grant_type=refresh_token&refresh_token=",
+                             pctencode(a, t.refresh));
+        grant = concat(a, grant, "&scope=openid%20profile%20email");
+        form  = mcpauthform(a, x, grant);
+        ctype = "application/x-www-form-urlencoded";
+    }
+    if (!mcpauthhttp(e, *a, x, "POST", x->tokenurl, ctype, form)) {
         mcpauthfree(e, x);
-        *why = "ChatGPT's sign-in could not be refreshed: the token request "
-               "could not be made";
+        Str msg = epservice(ep->kind);
+        msg  = concat(a, msg, "'s sign-in could not be refreshed: the token "
+                              "request could not be made");
+        *why = msg;
         return EPAUTH_NONE;
     }
     return EPAUTH_WAIT;
@@ -15822,6 +15928,36 @@ static Str chatgptheaders(Engine *e, Arena *a, Endpoint *ep, Str sid, u64 *sent)
     }
     return finish(&b);
 }
+
+// A claude endpoint's request headers, beyond authheaders': its access
+// token, and the finger of Claude Code, without which Anthropic refuses
+// a subscription's token. Nothing if it is not signed in, which the
+// server then refuses. sid is the session's.
+static Str claudeheaders(Engine *e, Arena *a, Endpoint *ep, Str sid, u64 *sent)
+{
+    McpTokens t = mcptokens(e, a, ep->name, epauthurl(e, a, ep), 1);
+    Buf       b(a, 512 + t.access.len + sid.len);
+    if (t.access.len) {
+        print(&b, "Authorization: Bearer ");
+        print(&b, t.access);
+        print(&b, "\r\n");
+    }
+    print(&b, "User-Agent: claude-cli/");
+    print(&b, claudeversion);
+    print(&b, " (external, cli)\r\n");
+    print(&b, "x-app: cli\r\n");
+    print(&b, "anthropic-dangerous-direct-browser-access: true\r\n");
+    if (sid.len) {
+        print(&b, "X-Claude-Code-Session-Id: ");
+        print(&b, sid);
+        print(&b, "\r\n");
+    }
+    if (sent) {
+        *sent = t.access.len ? hash(t.access) : 0;
+    }
+    return finish(&b);
+}
+
 
 // A copilot endpoint's request headers, beyond authheaders': its token,
 // the API's version, what the request is (CpHint, none for a listing),
@@ -15913,7 +16049,7 @@ static b32 epsignedin(Engine *e, Arena *a, Str name, Endpoint *ep, Str *why)
         return 0;
     } else if (!epsigned(ep->kind)) {
         *why = concat(a, concat(a, "endpoint ", name),
-                      Str(" is not of kind chatgpt or copilot"));
+                      Str(" is not of kind chatgpt, copilot or claude"));
         return 0;
     } else if (ep->relay.len) {
         *why = concat(a, concat(a, "endpoint ", name),
@@ -16105,6 +16241,16 @@ static void cmdepauth(Engine *e, Arena scratch, i64 id, Json *j)
         return;
     }
     x->redirect = clone(&x->arena, redirect);
+    if (ep.kind == EP_CLAUDE) {
+        x->epkind   = EP_CLAUDE;
+        x->issuer   = clone(&x->arena, Str("https://claude.ai"));
+        x->authz    = clone(&x->arena, claudeauthz);
+        x->tokenurl = clone(&x->arena, claudetoken);
+        x->scope    = clone(&x->arena, claudescope);
+        mcpauthgo(e, scratch, x);
+        return;
+    }
+    x->epkind   = EP_CHATGPT;
     x->issuer   = clone(&x->arena, e->chatgptauth);
     x->authz    = clone(&x->arena, concat(&scratch, e->chatgptauth, "/oauth/authorize"));
     x->tokenurl = clone(&x->arena, concat(&scratch, e->chatgptauth, "/oauth/token"));
@@ -17481,12 +17627,13 @@ static void sendtitle(Session *s, Arena scratch)
         req.history = {&m, 1, 1};
     }
     i32 wire = tt->ep.wire;
+    req.oauth = tt->ep.kind==EP_CLAUDE;
     Str body = wire==EP_ANTHROPIC ? anencode(&s->attempt, scratch, &req) :
                epresponses(wire)  ? rsencode(&s->attempt, scratch, &req,
                                              tt->ep.kind==EP_CHATGPT)
                                   : encodechat(&s->attempt, scratch, &req);
     Str url  = callurl(&scratch, &tt->ep);
-    Str beta = req.inlined ? anbeta : Str{};
+    Str beta = tt->ep.kind==EP_CLAUDE ? claudebeta : req.inlined ? anbeta : Str{};
     s->inlined = req.inlined ? clone(&s->attempt, tt->mc.name) : Str{};
     if (!startreq(s, scratch, &tt->ep, "POST", url, body, "text/event-stream", 0, 0, beta)) {
         titleend(s, scratch);
@@ -18218,7 +18365,7 @@ static b32 endpointconf(Engine *e, Arena *perm, Str which, Endpoint *ep)
         ep->idle      = cfgms(cfg, "endpoint", name, "idle_timeout", local)*MS;
         ep->progress  = cfgms(cfg, "endpoint", name, "progress_timeout", local)*MS;
         ep->kind      = ru.kind;
-        ep->wire      = ru.kind==EP_COPILOT || local ? EP_OPENAI : ru.kind;  // until discovered
+        ep->wire      = ru.kind==EP_COPILOT || local ? EP_OPENAI : epwire(ru.kind);  // until discovered
         return 1;
     }
     Url u = parseurl(url);
@@ -18243,7 +18390,7 @@ static b32 endpointconf(Engine *e, Arena *perm, Str which, Endpoint *ep)
     ep->key       = ep->held ? Str{} : cfgsecret(cfg, perm, "endpoint", name, "key");
     Str kind      = trim(cfgget(cfg, "endpoint", name, "kind", 0));
     ep->kind      = epkindof(kind);
-    ep->wire      = ep->kind==EP_COPILOT ? EP_OPENAI : ep->kind;  // until discovered
+    ep->wire      = epwire(ep->kind);  // until discovered
     ep->api       = {};
     if (ep->kind==EP_COPILOT && name.len && sameurl(url, epkindurl(EP_COPILOT))) {
         // The account's own API, which signing in learned, in place of
@@ -27409,7 +27556,8 @@ static void listerreply(Engine *e, Arena scratch, Lister *l)
         putstrkey(&w.json, "name", p->name);
         putstrkey(&w.json, "url", p->url);
         putstrkey(&w.json, "kind", p->kind);
-        if ((p->kind=="chatgpt" || p->kind=="copilot") && !relayurl(p->url).ok) {
+        if ((p->kind=="chatgpt" || p->kind=="copilot" || p->kind=="claude") &&
+                !relayurl(p->url).ok) {
             // Who is signed in, for its page
             Endpoint  ep = {};
             ep.name      = p->name;
@@ -27524,7 +27672,8 @@ static void cmdmodels(Engine *e, Arena scratch, i64 id)
         HttpReq r = {};
         r.method    = "GET";
         r.url       = epurl(&t, &ep, eplistpath(ep.kind));
-        r.headers   = authheaders(&t, &ep, "application/json");
+        r.headers   = authheaders(&t, &ep, "application/json",
+                                  ep.kind==EP_CLAUDE ? claudebeta : Str{});
         if (epsigned(ep.kind) && !ep.relay.len) {
             Str why = {};
             if (epauth(e, &t, &ep, 0, &why) == EPAUTH_NONE) {
@@ -27532,7 +27681,8 @@ static void cmdmodels(Engine *e, Arena scratch, i64 id)
                 p->done = 1;
                 continue;
             }
-            Str more  = ep.kind==EP_CHATGPT ? chatgptheaders(e, &t, &ep, {}, 0)
+            Str more  = ep.kind==EP_CHATGPT ? chatgptheaders(e, &t, &ep, {}, 0) :
+                        ep.kind==EP_CLAUDE  ? claudeheaders(e, &t, &ep, {}, 0)
                                             : copilotheaders(e, &t, &ep, {}, {});
             r.headers = concat(&t, r.headers, more);
         }

@@ -593,7 +593,25 @@ static Str anencode(Arena *a, Arena tmp, ChatReq *r)
     putobject(&w);
     putstrkey(&w, "model", mc->name);
     putintkey(&w, "max_tokens", most);
-    if (r->system.len) {
+    if (r->oauth) {
+        // A subscription's token: the request wears Claude Code's
+        // identity first, then what the harness itself would say, which
+        // is where the prefix's cache breakpoint goes
+        putkey(&w, "system");
+        putarray(&w);
+        putobject(&w);
+        putstrkey(&w, "type", "text");
+        putstrkey(&w, "text", claudesystem);
+        putend(&w);
+        if (r->system.len) {
+            putobject(&w);
+            putstrkey(&w, "type", "text");
+            putstrkey(&w, "text", r->system);
+            ancache(&w);
+            putend(&w);
+        }
+        putend(&w);
+    } else if (r->system.len) {
         putkey(&w, "system");
         putarray(&w);
         putobject(&w);

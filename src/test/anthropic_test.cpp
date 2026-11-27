@@ -340,6 +340,19 @@ static void test_anthropic(Test *t)
         expect(t, "an.bare tools", istr(a, find(five, "tool")), "-1");
         expect(t, "an.bare system", istr(a, find(five, "system")), "-1");
 
+        // A subscription's token: Claude Code's identity first, then the
+        // harness's own system prompt, with the prefix's breakpoint
+        ChatReq oauth = bare;
+        oauth.oauth  = 1;
+        oauth.system = "S";
+        Str ob   = anencode(a, tmp, &oauth);
+        Str rest = cuthead(ob, find(ob, "\"system\""));
+        expect(t, "an.oauth system", takehead(rest, find(rest, ",\"messages\"")),
+               "\"system\":[{\"type\":\"text\",\"text\":\"You are Claude Code, "
+               "Anthropic's official CLI for Claude.\"},{\"type\":\"text\","
+               "\"text\":\"S\",\"cache_control\":{\"type\":\"ephemeral\"}}]");
+        expect(t, "an.oauth shape", anshape(a, ob), "user:text*");
+
         // A paused response goes back last, as it is
         Msg paused[2] = {h[0], h[1]};
         bare.history = {paused, 2, 2};

@@ -894,6 +894,7 @@ struct McpAuth {
     Str        name;      // the server's, or the endpoint's
     Str        resource;  // and its URL
     b32        ep;        // an endpoint's, not a server's
+    i32        epkind;    // and its kind (EP_*), for its tokens
     Str        account;   // the endpoint's, refreshing: kept unless replaced
     Str        email;
     Str        plan;
@@ -1137,7 +1138,10 @@ static Str mcpauthurl(Arena *a, McpAuth *x, Str challenge)
     print(&b, challenge);
     print(&b, "&code_challenge_method=S256&state=");
     print(&b, pctencode(a, x->state));
-    if (x->ep) {
+    if (x->ep && x->epkind == EP_CLAUDE) {
+        // As Claude Code asks: the page shows a code to paste as well
+        print(&b, "&code=true");
+    } else if (x->ep) {
         // As the Codex CLI asks, for a token the Codex backend takes
         print(&b, "&id_token_add_organizations=true&codex_cli_simplified_flow=true");
         print(&b, "&originator=");
@@ -1172,6 +1176,24 @@ static Str chatgptloopback(Os *os, Arena *a, Mailbox *mbox, u32 type, u64 id)
         }
     }
     return {};
+}
+
+// Listen for the browser's return from Claude's sign-in, which takes
+// Claude Code's own redirect: localhost at port 54545. With the test
+// hook (PROSPERO_TEST_CLAUDE_AUTH) any port does, at 127.0.0.1. The
+// redirect, or null if the port is taken.
+static Str claudeloopback(Os *os, Arena *a, Mailbox *mbox, u32 type, u64 id)
+{
+    b32 test = os_getenv(os, a, "PROSPERO_TEST_CLAUDE_AUTH").len > 0;
+    i32 port = test ? 0 : 54545;
+    if (!os_loopback(os, mbox, type, id, 10*60*1000, "/callback", &port)) {
+        return {};
+    }
+    Buf b(a, 64);
+    print(&b, test ? Str("http://127.0.0.1:") : Str("http://localhost:"));
+    print(&b, (i64)port);
+    print(&b, "/callback");
+    return finish(&b);
 }
 
 // The loopback listener's (os_loopback): the target of a request for
