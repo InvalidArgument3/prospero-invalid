@@ -99,8 +99,10 @@ static Str deployopts[] = {
 };
 
 static Str deployprobe =
-    "uname -sm && echo %OS% || (echo %OS% %PROCESSOR_ARCHITECTURE% "
-    "%PROCESSOR_ARCHITEW6432% && ver)";
+    // No subshell: fish rejects "(...)", and sh, bash and cmd.exe
+    // all take "&&" and "||" as they are.
+    "uname -sm && echo %OS% || echo %OS% %PROCESSOR_ARCHITECTURE% "
+    "%PROCESSOR_ARCHITEW6432%";
 
 struct DeployConf {
     Str       name;        // for messages: the remote's name, or ssh
