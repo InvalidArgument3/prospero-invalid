@@ -4108,7 +4108,11 @@ static Anchor viewanchor(View *v, Measure *ms, f32 width, f32 scale, f32 head, f
 static f64 anchory(View *v, Anchor an, Measure *ms, f32 width, f32 scale, f32 head)
 {
     ViewMsg *m = &v->msgs[an.msg];
-    if (an.off<0 || m->collapsed) {
+    if (m->collapsed) {
+        f64 dy = an.dy>v->extra ? 0 : an.dy;
+        return m->top + (dy<0 ? 0 : dy);
+    }
+    if (an.off < 0) {
         return m->top + an.dy;
     }
     MsgLayout *ml = msglayout(v, an.msg, ms, width, scale);

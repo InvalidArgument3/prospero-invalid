@@ -295,6 +295,7 @@ static void test_helpskill(Test *t)
     expect(t, "view files", istr(a, d.kind==DEST_VIEW && d.pane==9), "1");  // PANE_FILES
     expect(t, "view none", istr(a, helpdest(a, "view:nope").pane), "-1");
     expect(t, "web", istr(a, helpdest(a, "HTTPS://example.com/").kind), istr(a, DEST_WEB));
+    expect(t, "web www", istr(a, helpdest(a, "www.example.com/x").kind), istr(a, DEST_WEB));
     // A file: URL is a file's link, as Claude Desktop takes them (C5);
     // another scheme is still nothing Prospero opens
     d = helpdest(a, "file:///etc/passwd");

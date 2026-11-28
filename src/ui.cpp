@@ -749,6 +749,17 @@ static void settheme(Gui *g, Str name)
     applytheme(g);
 }
 
+static void sizekeep(Gui *g, GuiSession *gs, f32 charw, f32 lineh);
+
+static void keepfoldplace(Gui *g, GuiSession *s)
+{
+    if (!g->fonts.gen || !s || !s->view || !s->win || s->stick || s->view->lastw<=0) {
+        return;
+    }
+    FontMetrics fm = fontmetrics(&g->fonts, 0);
+    sizekeep(g, s, fontadvance(&g->fonts, 0, 'n'), fm.lineh);
+}
+
 // Show reasoning as [ui] thinking says: THINK_*, or -1 for an unknown
 // name, which means fold. Every view at once, in one frame.
 static void setthinking(Gui *g, i32 mode)
@@ -757,7 +768,10 @@ static void setthinking(Gui *g, i32 mode)
     b32 changed = g->thinkset != mode;
     g->thinkset = mode;
     for (GuiSession *s = g->sessions; s; s = s->next) {
-        changed |= s->view && viewthink(s->view, mode);
+        if (s->view && s->view->thinking != mode) {
+            keepfoldplace(g, s);
+            changed |= viewthink(s->view, mode);
+        }
     }
     if (changed) {
         g->thinkhidshown = 0;
@@ -793,7 +807,10 @@ static void settools(Gui *g, i32 mode)
     b32 changed = g->toolset != mode;
     g->toolset = mode;
     for (GuiSession *s = g->sessions; s; s = s->next) {
-        changed |= s->view && viewtools(s->view, mode);
+        if (s->view && s->view->toolmode != mode) {
+            keepfoldplace(g, s);
+            changed |= viewtools(s->view, mode);
+        }
     }
     if (changed) {
         g->woke |= WOKE_FORCE;
@@ -810,25 +827,34 @@ static void settools(Gui *g, i32 mode)
 static void setsessionshell(Gui *g, GuiSession *s, b32 on)
 {
     s = s ? s : g->sess;
-    if (s && s->view && viewfoldshell(s->view, on)) {
-        scheddirty(&g->sched);
+    if (s && s->view && s->view->foldshell != on) {
+        keepfoldplace(g, s);
+        if (viewfoldshell(s->view, on)) {
+            scheddirty(&g->sched);
+        }
     }
 }
 
 static void setsessiontools(Gui *g, GuiSession *s, b32 on)
 {
     s = s ? s : g->sess;
-    if (s && s->view && viewshowtools(s->view, on)) {
-        scheddirty(&g->sched);
+    if (s && s->view && s->view->showtools != on) {
+        keepfoldplace(g, s);
+        if (viewshowtools(s->view, on)) {
+            scheddirty(&g->sched);
+        }
     }
 }
 
 static void setsessionthink(Gui *g, GuiSession *s, b32 on)
 {
     s = s ? s : g->sess;
-    if (s && s->view && viewshowthink(s->view, on)) {
-        g->thinkhidshown = 0;
-        scheddirty(&g->sched);
+    if (s && s->view && s->view->showthink != on) {
+        keepfoldplace(g, s);
+        if (viewshowthink(s->view, on)) {
+            g->thinkhidshown = 0;
+            scheddirty(&g->sched);
+        }
     }
 }
 
@@ -4722,7 +4748,7 @@ static Str linktip(Gui *g, Arena *a, Str link, LinkFrom *from)
                         : concat(a, "View \xe2\x86\x92 ", Str{(u8 *)panenames[d.pane],
                                      (iz)__builtin_strlen(panenames[d.pane])});
     case DEST_WEB:
-        return link;
+        return helpstarts(link, "www.") ? concat(a, "https://", link) : link;
     case DEST_FILE:
         return filelinktip(g, a, link, &d, from);
     }
@@ -4764,13 +4790,15 @@ static void followlink(Gui *g, Arena scratch, Str link, LinkFrom *from)
             setpane(g, d.pane, 1);
         }
         break;
-    case DEST_WEB:
+    case DEST_WEB: {
+        Str url = helpstarts(link, "www.") ? concat(&a, "https://", link) : link;
         if (g->drive && !g->realreveal) {
-            g->linkopened = clone(&g->perm, link);
-        } else {
-            os_guiopenurl(g->os, a, link);
+            g->linkopened = clone(&g->perm, url);
+        } else if (!os_guiopenurl(g->os, a, url) && g->sess) {
+            setnote(g, g->sess, concat(&a, "the browser could not be opened: visit ", url), 1);
         }
         break;
+    }
     case DEST_FILE:
         filelinkopen(g, &a, &d, from);
         break;
@@ -6390,7 +6418,9 @@ static void drawtranscript(Gui *g)
     // left, the view is not at the end, so it does not follow it.
     f64 end  = total + pad - winh;
     f64 past = want - end;
-    past = past<0 || bottom ? 0 : past;
+    f64 maxs = winh - v->extra - pad;
+    maxs = maxs<0 ? 0 : maxs;
+    past = past<0 || bottom ? 0 : past>maxs ? maxs : past;
     if (v->foldkeep) {
         v->slack = past;
     }

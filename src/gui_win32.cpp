@@ -2292,7 +2292,11 @@ extern "C" int w32gui_clipput(void *p, void const *png, long long len)
 
 extern "C" int w32gui_reveal(unsigned short const *dir)
 {
-    HINSTANCE r = ShellExecuteW(0, L"open", (wchar_t const *)dir, 0, 0, SW_SHOWNORMAL);
+    HRESULT   co = CoInitializeEx(0, COINIT_APARTMENTTHREADED);
+    HINSTANCE r  = ShellExecuteW(0, L"open", (wchar_t const *)dir, 0, 0, SW_SHOWNORMAL);
+    if (SUCCEEDED(co)) {
+        CoUninitialize();
+    }
     return (INT_PTR)r > 32;
 }
 

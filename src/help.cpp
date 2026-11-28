@@ -478,7 +478,8 @@ static Dest helpdest(Arena *a, Str link)
             r.pane = equalfold(name, viewnames[i]) ? i : r.pane;
         }
 
-    } else if (helpstarts(link, "http://") || helpstarts(link, "https://")) {
+    } else if (helpstarts(link, "http://") || helpstarts(link, "https://") ||
+               (helpstarts(link, "www.") && cut(cuthead(link, 4), '.').ok)) {
         r.kind = DEST_WEB;
 
     } else if (link.len && link[0]=='#') {
