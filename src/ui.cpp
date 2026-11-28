@@ -19042,6 +19042,7 @@ struct Upd {
     char  tag[64];
     char  url[512];
     char  msg[256];
+    char  relaunch[1024];
 };
 static Upd upd;
 
@@ -19090,7 +19091,7 @@ static Str updtoken(Gui *g, Arena *a)
 static Str updapi(Gui *g, Arena *a)
 {
     Str v = cfgrowval(g, "update", Str{}, "url");
-    return v.len ? v : Str("https://git.ramshacklegame.com/api/v4/projects/58/releases?per_page=1");
+    return v.len ? v : Str("https://git.ramshacklegame.com/api/v4/projects/58/releases?per_page=10");
 }
 
 // The fork's build number in a tag: v0.23.0-invalid.5 is 5.
@@ -19257,14 +19258,29 @@ static void updoffer(Gui *g, Arena *a)
         return;
     }
     Json *j     = jsonparse(a, r.data).root;
-    Json *first = j && j->type==JSON_ARRAY ? j->child : j;
-    if (!first || first->type!=JSON_OBJECT) {
+    Json *best  = 0;
+    i64   bestn = -1;
+    if (j && j->type == JSON_ARRAY) {
+        for (Json *it = j->child; it; it = it->next) {
+            if (it->type != JSON_OBJECT) {
+                continue;
+            }
+            i64 n = updbuild(jsonstr(jsonget(it, "tag_name")));
+            if (!best || n > bestn) {
+                best  = it;
+                bestn = n;
+            }
+        }
+    } else if (j && j->type == JSON_OBJECT) {
+        best = j;
+    }
+    if (!best) {
         upd.st   = upd.manual ? APPUPD_FAILED : APPUPD_IDLE;
         upd.open = upd.manual;
         updcopystr(upd.msg, sizeof(upd.msg), "no release in the answer");
         return;
     }
-    Str tag = jsonstr(jsonget(first, "tag_name"));
+    Str tag = jsonstr(jsonget(best, "tag_name"));
     updcopystr(upd.tag, sizeof(upd.tag), tag);
     if (updbuild(tag) <= updbuild(Str(PROSPERO_DESCRIBE))) {
         upd.st   = upd.manual ? APPUPD_UPTODATE : APPUPD_IDLE;
@@ -19272,7 +19288,7 @@ static void updoffer(Gui *g, Arena *a)
         return;
     }
     Str url = {};
-    Json *links = jsonget(jsonget(first, "assets"), "links");
+    Json *links = jsonget(jsonget(best, "assets"), "links");
     for (Json *l = links ? links->child : 0; l; l = l->next) {
         if (jsonstr(jsonget(l, "name")) == UPD_ASSET) {
             url = jsonstr(jsonget(l, "url"));
@@ -19367,18 +19383,33 @@ static void updinstall(Gui *g, Arena *a)
     chmod(cstr(a, exe), 0755);
 #endif
     os_remove(g->os, *a, neu);
-    Slice<Str> av = {};
-    av = push(a, av, exe);
-    if (!os_launch(g->os, *a, av, userhome(g->os, a), guienv(g, a))) {
-        os_remove(g->os, *a, exe);
-        os_rename(g->os, *a, old, exe);
-        upd.st   = APPUPD_FAILED;
-        upd.open = 1;
-        updcopystr(upd.msg, sizeof(upd.msg), "cannot launch the new exe");
-        return;
-    }
+    updcopystr(upd.relaunch, sizeof(upd.relaunch), exe);
     upd.st  = APPUPD_DONE;
     g->quit = 1;
+#endif
+}
+
+// Launched after the window and single-instance door close, with a 1s
+// delay so this process has fully exited before the new binary starts.
+static void updrelaunch(Gui *g, Arena a)
+{
+    if (!upd.relaunch[0]) {
+        return;
+    }
+    Str exe = Str{(u8 *)upd.relaunch, (iz)strnlen(upd.relaunch, sizeof(upd.relaunch))};
+    Slice<Str> av = {};
+#if defined(_WIN32)
+    av = push(&a, av, Str("cmd.exe"));
+    Str cmd = concat(&a, "cmd.exe /c ping -n 2 127.0.0.1 >nul & start \"\" \"",
+                     concat(&a, exe, "\""));
+    os_launch(g->os, a, av, userhome(g->os, &a), guienv(g, &a), cmd, 0);
+#else
+    av = push(&a, av, Str("/bin/sh"));
+    av = push(&a, av, Str("-c"));
+    av = push(&a, av, Str("sleep 1; exec \"$1\""));
+    av = push(&a, av, Str("_"));
+    av = push(&a, av, exe);
+    os_launch(g->os, a, av, userhome(g->os, &a), guienv(g, &a), {}, 0);
 #endif
 }
 

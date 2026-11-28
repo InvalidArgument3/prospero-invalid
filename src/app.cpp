@@ -32477,5 +32477,6 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     }
     g->splitter.ClearFreeMemory();
     ImGui::DestroyContext();
+    updrelaunch(g, g->frame);
     return 0;
 }
