@@ -16513,16 +16513,81 @@ static Json *usagejson(Gui *g, Arena a, Str file)
     return root && root->type==JSON_OBJECT ? root : 0;
 }
 
-static Str usageclock(Arena a, Str iso)
+static i32 parse2(u8 const *p)
 {
-    // 2026-11-28T11:39:59Z, or with an offset: the time, in UTC
-    return iso.len >= 16 && iso.data[10]=='T' ? Str{iso.data+11, 5} : Str{};
+    return (p[0]<'0' || p[0]>'9' || p[1]<'0' || p[1]>'9') ? -1
+           : (p[0]-'0')*10 + (p[1]-'0');
+}
+
+static Str usageclock(Gui *g, Arena *a, Str iso)
+{
+    // 2026-11-28T11:39:59Z or 2026-12-01T09:59:59.802552+00:00 -> local time
+    if (iso.len < 16 || iso.data[4]!='-' || iso.data[7]!='-' ||
+            iso.data[10]!='T' || iso.data[13]!=':') {
+        return {};
+    }
+    i32 y0 = parse2(iso.data), y1 = parse2(iso.data + 2);
+    i32 mo = parse2(iso.data + 5), da = parse2(iso.data + 8);
+    i32 hh = parse2(iso.data + 11), mm = parse2(iso.data + 14);
+    if (y0<0 || y1<0 || mo<1 || mo>12 || da<1 || da>31 || hh<0 || hh>23 || mm<0 || mm>59) {
+        return {};
+    }
+    i64 y  = y0*100 + y1;
+    i32 ss = (iso.len >= 19 && iso.data[16]==':') ? parse2(iso.data + 17) : 0;
+    ss = ss < 0 ? 0 : ss;
+    // Parse optional trailing timezone offset (+HH:MM / -HH:MM)
+    i64 tz = 0;
+    for (iz i = 16; i < iso.len; i++) {
+        u8 c = iso.data[i];
+        if ((c=='+' || c=='-') && i+6 <= iso.len && iso.data[i+3]==':') {
+            i32 th = parse2(iso.data + i + 1);
+            i32 tm = parse2(iso.data + i + 4);
+            if (th >= 0 && tm >= 0) {
+                tz = (c=='+' ? 1 : -1) * (th*3600 + tm*60);
+            }
+            break;
+        }
+    }
+    i64 yr   = y - (mo <= 2);
+    i64 era  = (yr >= 0 ? yr : yr - 399) / 400;
+    i64 yoe  = yr - era*400;
+    i64 doy  = (153*(mo + (mo > 2 ? -3 : 9)) + 2)/5 + da - 1;
+    i64 doe  = yoe*365 + yoe/4 - yoe/100 + doy;
+    i64 days = era*146097 + doe - 719468;
+    i64 utc  = days*86400 + hh*3600 + mm*60 + ss - tz;
+
+    i64 nowms  = os_time(g->os);
+    i64 loc    = utc + os_utcoffset(g->os, utc*1000);
+    i64 d      = floordiv(loc, 86400);
+    i64 n      = floordiv(floordiv(nowms, 1000) + os_utcoffset(g->os, nowms), 86400);
+    i64 s      = loc - d*86400;
+    Buf b(a, 48);
+    if (d != n) {
+        static char const wdays[][4]  = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+        static char const months[][4] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+        i64 ly;
+        i32 lm, ld;
+        civildate(d, &ly, &lm, &ld);
+        i64 wd = (d + 4) % 7;
+        wd = wd < 0 ? wd + 7 : wd;
+        print(&b, Str(wdays[wd]));
+        putbyte(&b, ' ');
+        print(&b, Str(months[lm - 1]));
+        putbyte(&b, ' ');
+        print(&b, (i64)ld);
+        putbyte(&b, ' ');
+    }
+    print2(&b, s/3600);
+    putbyte(&b, ':');
+    print2(&b, s/60%60);
+    return finish(&b);
 }
 
 struct UsageBar {
     f32  pct;
     char label[64];
-    char reset[16];
+    char reset[32];
 };
 
 struct UsageSnap {
@@ -16557,7 +16622,7 @@ static void readusage(Gui *g, Arena a, UsageSnap *u, Str file, b32 single)
         UsageBar *b = &u->bars[u->nbars++];
         b->pct      = (f32)jsonfloat(jsonget(w, "pct"), 0);
         Str reset   = single ? jsonstr(jsonget(w, "reset")) : jsonstr(jsonget(w, "resets"));
-        Str at      = usageclock(a, reset);
+        Str at      = usageclock(g, &a, reset);
         Str label   = single ? jsonstr(jsonget(d, "model"))
                      : i==0 ? Str("5-hour limit") : Str("Weekly, all models");
         if (!label.len) {
@@ -16583,7 +16648,7 @@ static void drawusagebars(Gui *g, char const *title, UsageSnap *u, f32 barw)
         ImGui::ProgressBar(b->pct <= 0 ? 0.0f : b->pct >= 100 ? 1.0f : b->pct/100.0f,
                            ImVec2(barw, 3*g->scale), "");
         if (b->reset[0]) {
-            ImGui::TextDisabled("Resets %s UTC", b->reset);
+            ImGui::TextDisabled("Resets %s", b->reset);
         }
     }
 }
