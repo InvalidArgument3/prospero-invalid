@@ -86,7 +86,7 @@ linux:
 
 windows:
   stage: build
-  image: $CI_IMAGE
+  image: buildpack-deps:noble
   timeout: 2h
   cache:
     key: deps-jammy
@@ -100,6 +100,9 @@ windows:
   script:
     - apt-get update
     - apt-get install -y --no-install-recommends python3 wine64 p7zip-full ninja-build zip
+    # The wine64 package may install only the versioned loader
+    - ln -sf /usr/bin/wine64-stable /usr/local/bin/wine64 || true
+    - wine64 --version
     - install_cmake
     # w64devkit, whose GCC (15 or later) runs under Wine
     - w="w64devkit-x64-$W64DEVKIT_VERSION.7z.exe"
