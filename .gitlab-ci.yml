@@ -69,10 +69,14 @@ linux:
   timeout: 2h
   cache:
     key: deps-jammy
+    when: always
     paths:
       - .deps
   rules:
     - if: $CI_COMMIT_TAG
+  retry:
+    max: 2
+    when: [script_failure]
   script:
     - apt-get update
     - apt-get install -y --no-install-recommends python3
@@ -90,10 +94,14 @@ windows:
   timeout: 2h
   cache:
     key: deps-jammy
+    when: always
     paths:
       - .deps
   rules:
     - if: $CI_COMMIT_TAG
+  retry:
+    max: 2
+    when: [script_failure]
   variables:
     WINEDEBUG: "-all"
     WINEDLLOVERRIDES: "mscoree,mshtml="
@@ -101,7 +109,7 @@ windows:
     - apt-get update
     - apt-get install -y --no-install-recommends python3 wine64 p7zip-full ninja-build zip
     # The wine64 package may install only the versioned loader
-    - ln -sf /usr/bin/wine64-stable /usr/local/bin/wine64 || true
+    - ln -sf /usr/lib/wine/wine64 /usr/local/bin/wine64 || true
     - wine64 --version
     - install_cmake
     # w64devkit, whose GCC (15 or later) runs under Wine
