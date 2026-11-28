@@ -1,0 +1,161 @@
+# GitLab CI for this fork: on a version tag (v0.22.0, or v0.22.0-<fork
+# suffix>), build the Linux and Windows GUIs from a source tarball whose
+# dependencies are bundled, and publish them as a GitLab Release.
+#
+# This mirrors the parts of upstream's .github/workflows/release.yml that
+# a self-hosted runner can do: no macOS build, and no code signing (the
+# Azure and Apple signing steps need upstream's secrets). The Windows
+# program is built on Linux with w64devkit's GCC under Wine, as upstream
+# does, since a distribution's Mingw-w64 predates #embed.
+#
+# The tag must name the project VERSION in CMakeLists.txt: v0.22.0, or a
+# suffix after it for this fork, such as v0.22.0-invalid.1.
+#
+# If the runner cannot pull Docker Hub images, set CI_IMAGE (CI/CD
+# variables) to an equivalent Ubuntu 22.04 image with git and python3.
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_TAG
+    - when: never
+
+stages:
+  - build
+  - release
+
+variables:
+  CI_IMAGE: buildpack-deps:jammy
+  DEBIAN_FRONTEND: noninteractive
+  GIT_DEPTH: "0"
+  WINEPREFIX: "$CI_PROJECT_DIR/.wine"
+  CMAKE_VERSION: "4.4.5"
+  CMAKE_SHA256: ed85135c5a5135b45e50423cb406dea04ca3338da0b8ef3c9ede963559680be0
+  W64DEVKIT_VERSION: "2.10.1"
+  W64DEVKIT_SHA256: add1edf984ce4d473cfeb7c52e0ab38db73a855bba6c7f564d5e16648eb2896a
+
+before_script:
+  # V is the project's VERSION, and the tag must be vV, or vV-<suffix>
+  - |
+    V=$(sed -n 's/^project(prospero VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)
+    if [ -z "$V" ]; then echo "no project VERSION in CMakeLists.txt"; exit 1; fi
+    case "$CI_COMMIT_TAG" in
+    "v$V"|"v$V"-*) ;;
+    *) echo "tag $CI_COMMIT_TAG is not v$V (the project VERSION)"; exit 1 ;;
+    esac
+  # A source tarball with every dependency unpacked under deps/, so the
+  # build itself needs no network. Cached between runs.
+  - |
+    unpack_source() {
+      python3 -I tools/dist.py --cache .deps -o dist/src.tar.gz "$CI_COMMIT_SHA"
+      mkdir -p work
+      tar xzf dist/src.tar.gz -C work
+    }
+  # CMake 4.4.5, as tools/linuxgui/install.sh installs it (Ubuntu's 3.22
+  # is too old for the project)
+  - |
+    install_cmake() {
+      c="cmake-$CMAKE_VERSION-linux-x86_64"
+      curl -fsSL --retry 3 -o "/tmp/$c.tar.gz" \
+        "https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION/$c.tar.gz"
+      echo "$CMAKE_SHA256  /tmp/$c.tar.gz" | sha256sum -c
+      tar xzf "/tmp/$c.tar.gz" -C /opt
+      ln -sf "/opt/$c/bin/cmake" /usr/local/bin/cmake
+      ln -sf "/opt/$c/bin/ctest" /usr/local/bin/ctest
+    }
+
+linux:
+  stage: build
+  image: $CI_IMAGE
+  timeout: 2h
+  cache:
+    key: deps-jammy
+    paths:
+      - .deps
+  rules:
+    - if: $CI_COMMIT_TAG
+  script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends python3
+    - sh tools/linuxgui/install.sh
+    - unpack_source
+    - sh "work/prospero-$V/tools/linuxgui/build.sh" "work/prospero-$V" build out
+  artifacts:
+    paths:
+      - out/
+    expire_in: 1 year
+
+windows:
+  stage: build
+  image: $CI_IMAGE
+  timeout: 2h
+  cache:
+    key: deps-jammy
+    paths:
+      - .deps
+  rules:
+    - if: $CI_COMMIT_TAG
+  variables:
+    WINEDEBUG: "-all"
+    WINEDLLOVERRIDES: "mscoree,mshtml="
+  script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends python3 wine64 p7zip-full ninja-build zip
+    - install_cmake
+    # w64devkit, whose GCC (15 or later) runs under Wine
+    - w="w64devkit-x64-$W64DEVKIT_VERSION.7z.exe"
+    - curl -fsSL --retry 3 -o "/tmp/$w" "https://github.com/skeeto/w64devkit/releases/download/v$W64DEVKIT_VERSION/$w"
+    - echo "$W64DEVKIT_SHA256  /tmp/$w" | sha256sum -c
+    - 7z x -o/opt "/tmp/$w" >/dev/null
+    - export W64DEVKIT=/opt/w64devkit
+    - unpack_source
+    - >
+      cmake -S "work/prospero-$V" -B build-win -G Ninja
+      -DCMAKE_TOOLCHAIN_FILE="work/prospero-$V/cmake/Toolchain-W64devkit-Wine.cmake"
+      -DCMAKE_EXE_LINKER_FLAGS=-s
+      -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+    - cmake --build build-win --target prospero
+    - mkdir -p out
+    - cp build-win/prospero.exe "out/prospero-$V-windows-x86_64.exe"
+    # It runs under Wine far enough to tell its version
+    - said=$(wine64 "out/prospero-$V-windows-x86_64.exe" --version)
+    - 'case "$said" in "prospero $V"|"prospero $V ("*) ;; *) echo "prospero.exe --version says: $said"; exit 1 ;; esac'
+    - python3 -I tools/winzip.py "out/prospero-$V-windows-x86_64.exe" "out/prospero-$V-windows-x86_64.zip"
+    - rm "out/prospero-$V-windows-x86_64.exe"
+  artifacts:
+    paths:
+      - out/
+    expire_in: 1 year
+
+release:
+  stage: release
+  image: $CI_IMAGE
+  timeout: 15m
+  rules:
+    - if: $CI_COMMIT_TAG
+  needs:
+    - job: linux
+      artifacts: true
+    - job: windows
+      artifacts: true
+  script:
+    # The release, once (a rerun keeps the one made before)
+    - |
+      curl -sS --request POST --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+        --data-urlencode "name=Prospero $V (invalid)" \
+        --data-urlencode "tag_name=$CI_COMMIT_TAG" \
+        --data-urlencode "description=Prospero $V, built from $CI_COMMIT_SHA on this fork. Upstream: https://github.com/skeeto/prospero" \
+        "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases" >/dev/null || true
+    # The assets: the two builds, from this pipeline's own artifacts
+    - |
+      for f in out/*; do
+        name=$(basename "$f")
+        case "$name" in
+        *linux*) job=linux ;;
+        *) job=windows ;;
+        esac
+        url="$CI_PROJECT_URL/-/jobs/artifacts/$CI_COMMIT_TAG/raw/out/$name?job=$job"
+        curl -sS --request POST --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+          --data-urlencode "name=$name" \
+          --data-urlencode "url=$url" \
+          "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases/$CI_COMMIT_TAG/assets/links" >/dev/null || true
+      done
