@@ -1,4 +1,4 @@
-# GitLab CI for this fork: on a version tag (v0.22.0, or v0.22.0-<fork
+# GitLab CI for this fork: on a version tag (v0.23.0, or v0.23.0-<fork
 # suffix>), build the Linux and Windows GUIs from a source tarball whose
 # dependencies are bundled, and publish them as a GitLab Release.
 #
@@ -8,8 +8,8 @@
 # program is built on Linux with w64devkit's GCC under Wine, as upstream
 # does, since a distribution's Mingw-w64 predates #embed.
 #
-# The tag must name the project VERSION in CMakeLists.txt: v0.22.0, or a
-# suffix after it for this fork, such as v0.22.0-invalid.1.
+# The tag must name the project VERSION in CMakeLists.txt: v0.23.0, or a
+# suffix after it for this fork, such as v0.23.0-invalid.1.
 #
 # If the runner cannot pull Docker Hub images, set CI_IMAGE (CI/CD
 # variables) to an equivalent Ubuntu 22.04 image with git and python3.
