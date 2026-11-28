@@ -293,7 +293,7 @@ static CfgKey cfgschema[] = {
 
     {"endpoint", "kind", CFG_ENUM, "openai", {},
      "openai anthropic responses chatgpt copilot claude deepseek openrouter "
-     "antigravity builtin",
+     "antigravity grok cursor builtin",
      "endpoint", "The API it speaks: openai (Chat Completions), anthropic "
      "(Messages), responses (OpenAI's Responses), chatgpt (Responses at "
      "ChatGPT, signed in with a ChatGPT account instead of a key), "
@@ -302,9 +302,11 @@ static CfgKey cfgschema[] = {
      "a Claude Pro or Max plan instead of a key), deepseek (DeepSeek's own "
      "API, an OpenAI format with its URL filled in), openrouter (OpenRouter's, "
      "many models behind one key), antigravity (the Antigravity CLI over a "
-     "local ACP bridge, on a Google subscription), or builtin (the built-in "
-     "model, Gemma 4 E2B, which Prospero's window runs on this computer, "
-     "with no url)"},
+     "local ACP bridge, on a Google subscription), grok (Responses at xAI, "
+     "signed in to SuperGrok or X Premium+ via device code), cursor (the "
+     "Cursor CLI over a local ACP bridge, on a Cursor subscription), or "
+     "builtin (the built-in model, Gemma 4 E2B, which Prospero's window "
+     "runs on this computer, with no url)"},
     {"endpoint", "url", CFG_URL, "", {}, {}, "endpoint",
      "Base URL: chat requests go to URL/v1/chat/completions, for kind "
      "anthropic to URL/v1/messages, for responses and chatgpt to "

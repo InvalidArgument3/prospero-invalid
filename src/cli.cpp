@@ -1134,9 +1134,12 @@ static i32 mcpmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
             print(&out, ".\n");
             os_print(os, 1, finish(&out));
         }
-    } else if (ep && trim(cfgget(cfg, "endpoint", name, "kind", 0))=="copilot") {
-        // GitHub's device flow: a code to enter at its page, from any
-        // browser, while the engine waits for it to be
+    } else if (ep && (trim(cfgget(cfg, "endpoint", name, "kind", 0))=="copilot" ||
+                      trim(cfgget(cfg, "endpoint", name, "kind", 0))=="grok")) {
+        // Device flow (GitHub Copilot or xAI Grok): a code to enter at its
+        // page, from any browser, while the engine waits for it to be
+        Str   kind = trim(cfgget(cfg, "endpoint", name, "kind", 0));
+        Str   svc  = kind=="grok" ? Str("xAI Grok") : Str("GitHub Copilot");
         Arena a = scratch;
         Json *r = mcpcliwait(&c, &a, mcpcmdline(&a, CMD_EPAUTH, 1, name), 1, 0);
         Str   url  = jsonstr(jsonget(r, "url"));
@@ -1148,7 +1151,9 @@ static i32 mcpmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
             os_print(os, 2, finish(&out));
             code = 1;
         } else {
-            print(&out, "To sign in to GitHub Copilot for endpoint ");
+            print(&out, "To sign in to ");
+            print(&out, svc);
+            print(&out, " for endpoint ");
             print(&out, name);
             print(&out, ", visit this in any browser:\n\n  ");
             print(&out, url);

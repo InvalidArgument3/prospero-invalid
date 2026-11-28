@@ -2777,6 +2777,7 @@ static void stopreq(Session *s)
 
 static Str chatgptheaders(Engine *, Arena *, Endpoint *, Str sid, u64 *sent);
 static Str claudeheaders(Engine *, Arena *, Endpoint *, Str sid, u64 *sent);
+static Str grokheaders(Engine *, Arena *, Endpoint *, u64 *sent);
 static Str epsigninmsg(Arena *, Str name);
 static b32 authgate(Session *, Arena, Endpoint *);
 
@@ -2831,7 +2832,10 @@ static b32 startreq(Session *s, Arena scratch, Endpoint *ep, Str method,
     } else if (ep->kind==EP_COPILOT && !ep->relay.len) {
         Str more  = copilotheaders(e, &scratch, ep, s->sid, cphint(s));
         r.headers = concat(&scratch, r.headers, more);
-    } else if (ep->kind==EP_ANTIGRAVITY && !ep->relay.len) {
+    } else if (ep->kind==EP_GROK && !ep->relay.len) {
+        Str more  = grokheaders(e, &scratch, ep, &s->authsent);
+        r.headers = concat(&scratch, r.headers, more);
+    } else if ((ep->kind==EP_ANTIGRAVITY || ep->kind==EP_CURSOR) && !ep->relay.len) {
         // The ACP bridge runs agy in this session's directory, and
         // keeps one of its own sessions for each of ours
         Buf h(&scratch, 128 + s->cwd.len + s->sid.len);
@@ -4231,7 +4235,7 @@ static void ondone(Session *s, Arena scratch, i32 err, Str text)
         }
         Endpoint *rep = reqep(s);
         b32       cgp = rep->kind==EP_CHATGPT;
-        if ((cgp || rep->kind==EP_CLAUDE) && !rep->relay.len && s->status==401 &&
+        if ((cgp || rep->kind==EP_CLAUDE || rep->kind==EP_GROK) && !rep->relay.len && s->status==401 &&
                 !s->authretried) {
             // Refused: refreshed, once a turn, and sent again at no cost
             s->authretried = 1;
@@ -15837,14 +15841,22 @@ static Str const claudescope   = "org:create_api_key user:profile user:inference
 // scopes (RFC 6749 6); org:create_api_key is login-only
 static Str const claudeversion = "2.1.326";
 
+// xAI Grok OAuth (SuperGrok / X Premium+): device-code flow, as Hermes does
+static Str const grokclient = "b1a00492-073a-47ea-816f-4c329264a828";
+static Str const grokissuer = "https://auth.x.ai";
+static Str const grokdevice = "https://auth.x.ai/oauth2/device/code";
+static Str const groktoken  = "https://auth.x.ai/oauth2/token";
+static Str const grokscope  = "openid profile email offline_access grok-cli:access api:access";
+
 // The OAuth client an endpoint signs in as: [endpoint] client_id, else
-// its kind's own, Prospero's GitHub app, the Codex CLI's, or Claude
-// Code's.
+// its kind's own, Prospero's GitHub app, the Codex CLI's, Claude
+// Code's, or xAI Grok CLI's.
 static Str epclient(Engine *e, Endpoint *ep)
 {
     Str c = trim(cfgget(e->cfg, "endpoint", ep->name, "client_id", 0));
     return c.len ? c : ep->kind==EP_COPILOT ? copilotclient :
-                    ep->kind==EP_CLAUDE  ? claudeclient : chatgptclient;
+                    ep->kind==EP_CLAUDE  ? claudeclient :
+                    ep->kind==EP_GROK    ? grokclient : chatgptclient;
 }
 
 static McpAuth *eprefreshing(Engine *e, Str name)
@@ -15927,6 +15939,13 @@ static i32 epauth(Engine *e, Arena *a, Endpoint *ep, u64 stale, Str *why)
         putend(&w);
         form  = finish(&b);
         ctype = "application/json";
+    } else if (ep->kind == EP_GROK) {
+        x->issuer   = clone(&x->arena, grokissuer);
+        x->tokenurl = clone(&x->arena, groktoken);
+        Str grant   = concat(a, "grant_type=refresh_token&refresh_token=",
+                             pctencode(a, t.refresh));
+        form  = mcpauthform(a, x, grant);
+        ctype = "application/x-www-form-urlencoded";
     } else {
         x->issuer   = clone(&x->arena, e->chatgptauth);
         x->tokenurl = clone(&x->arena, concat(a, e->chatgptauth, "/oauth/token"));
@@ -15997,6 +16016,22 @@ static Str claudeheaders(Engine *e, Arena *a, Endpoint *ep, Str sid, u64 *sent)
     if (sid.len) {
         print(&b, "X-Claude-Code-Session-Id: ");
         print(&b, sid);
+        print(&b, "\r\n");
+    }
+    if (sent) {
+        *sent = t.access.len ? hash(t.access) : 0;
+    }
+    return finish(&b);
+}
+
+// A grok endpoint's request headers: its OAuth bearer token.
+static Str grokheaders(Engine *e, Arena *a, Endpoint *ep, u64 *sent)
+{
+    McpTokens t = mcptokens(e, a, ep->name, epauthurl(e, a, ep), 1);
+    Buf       b(a, 64 + t.access.len);
+    if (t.access.len) {
+        print(&b, "Authorization: Bearer ");
+        print(&b, t.access);
         print(&b, "\r\n");
     }
     if (sent) {
@@ -16096,7 +16131,7 @@ static b32 epsignedin(Engine *e, Arena *a, Str name, Endpoint *ep, Str *why)
         return 0;
     } else if (!epsigned(ep->kind)) {
         *why = concat(a, concat(a, "endpoint ", name),
-                      Str(" is not of kind chatgpt, copilot or claude"));
+                      Str(" is not of kind chatgpt, copilot, claude or grok"));
         return 0;
     } else if (ep->relay.len) {
         *why = concat(a, concat(a, "endpoint ", name),
@@ -16119,13 +16154,22 @@ static Str ghform(Arena *a, Slice<Str> kv)
     return finish(&b);
 }
 
-// Ask GitHub again whether the code was entered.
+// Ask the device-flow provider again whether the code was entered.
 static void epdevicepoll(Engine *e, Arena scratch, McpAuth *x)
 {
+    x->pollat = 0;
+    if (x->epkind == EP_GROK) {
+        Str grant = concat(&scratch, "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code=",
+                           pctencode(&scratch, x->device));
+        Str body  = mcpauthform(&scratch, x, grant);
+        if (!mcpauthhttp(e, scratch, x, "POST", x->tokenurl, "application/x-www-form-urlencoded", body)) {
+            mcpauthfail(e, scratch, x, "xAI could not be asked whether the code was entered");
+        }
+        return;
+    }
     Str kv[] = {"client_id", x->client, "device_code", x->device,
                 "grant_type", "urn:ietf:params:oauth:grant-type:device_code"};
     Str body = ghform(&scratch, {kv, countof(kv)});
-    x->pollat = 0;
     if (!mcpauthhttp(e, scratch, x, "POST", x->tokenurl, "application/json", body)) {
         mcpauthfail(e, scratch, x, "GitHub could not be asked whether the code was entered");
     }
@@ -16160,9 +16204,13 @@ static void epdevicerecord(Engine *e, Arena scratch, McpAuth *x, Json *j)
     case MCPAUTH_DEVICE: {
         Str dc  = jsonstr(jsonget(j, "device_code"));
         Str uc  = jsonstr(jsonget(j, "user_code"));
-        Str uri = jsonstr(jsonget(j, "verification_uri"));
+        Str uri = jsonstr(jsonget(j, "verification_uri_complete"));
+        if (!uri.len) {
+            uri = jsonstr(jsonget(j, "verification_uri"));
+        }
         if (!dc.len || !uc.len || !uri.len) {
-            Str why = concat(&scratch, "GitHub gave no code: ", mcpautherr(&scratch, x));
+            Str who = x->epkind==EP_GROK ? Str("xAI") : Str("GitHub");
+            Str why = concat(&scratch, concat(&scratch, who, " gave no code: "), mcpautherr(&scratch, x));
             mcpauthfail(e, scratch, x, why);
             return;
         }
@@ -16187,6 +16235,26 @@ static void epdevicerecord(Engine *e, Arena scratch, McpAuth *x, Json *j)
         Str tok = jsonstr(jsonget(j, "access_token"));
         Str err = jsonstr(jsonget(j, "error"));
         if (tok.len) {
+            if (x->epkind == EP_GROK) {
+                i64 exp     = jsonint(jsonget(j, "expires_in"), 0);
+                McpTokens t = {};
+                t.url       = x->resource;
+                t.issuer    = x->issuer;
+                t.client    = x->client;
+                t.access    = tok;
+                t.refresh   = jsonstr(jsonget(j, "refresh_token"));
+                t.expires   = exp > 0 ? os_time(e->os)/1000 + exp : 0;
+                if (!mcpsavetokens(e, scratch, x->name, &t, 1)) {
+                    Str why = concat(&scratch, "the token could not be saved: ",
+                                     os_lasterr(e->os, &scratch));
+                    mcpauthfail(e, scratch, x, why);
+                    return;
+                }
+                Str name = clone(&scratch, x->name);
+                epdeviceend(e, scratch, x, {});
+                epauthwake(e, scratch, name, {});
+                return;
+            }
             x->access = clone(&x->arena, tok);
             x->stage  = MCPAUTH_USER;
             x->by     = now + 60*SEC;
@@ -16264,7 +16332,7 @@ static void cmdepauth(Engine *e, Arena scratch, i64 id, Json *j)
     if (!epsignedin(e, &scratch, name, &ep, &why)) {
         reply(e, scratch, id, 0, why, {});
         return;
-    } else if (!(cp = ep.kind==EP_COPILOT) && !redirect.len &&
+    } else if (!(cp = ep.kind==EP_COPILOT || ep.kind==EP_GROK) && !redirect.len &&
                ep.kind != EP_CLAUDE) {
         reply(e, scratch, id, 0, "no redirect was given", {});
         return;
@@ -16281,10 +16349,22 @@ static void cmdepauth(Engine *e, Arena scratch, i64 id, Json *j)
     x->cmd    = id;
     x->client = clone(&x->arena, epclient(e, &ep));
     if (cp) {
+        x->epkind = ep.kind;
+        x->stage  = MCPAUTH_DEVICE;
+        x->by     = os_ticks(e->os) + 60*SEC;
+        if (ep.kind == EP_GROK) {
+            x->issuer   = clone(&x->arena, grokissuer);
+            x->tokenurl = clone(&x->arena, groktoken);
+            Str body    = concat(&scratch, "client_id=", pctencode(&scratch, x->client));
+            body        = concat(&scratch, body, "&scope=");
+            body        = concat(&scratch, body, pctencode(&scratch, grokscope));
+            if (!mcpauthhttp(e, scratch, x, "POST", grokdevice, "application/x-www-form-urlencoded", body)) {
+                mcpauthfail(e, scratch, x, "xAI could not be asked for a code");
+            }
+            return;
+        }
         x->issuer   = clone(&x->arena, e->ghauth);
         x->tokenurl = clone(&x->arena, concat(&scratch, e->ghauth, "/login/oauth/access_token"));
-        x->stage    = MCPAUTH_DEVICE;
-        x->by       = os_ticks(e->os) + 60*SEC;
         Str kv[]    = {"client_id", x->client, "scope", "read:user"};
         Str url     = concat(&scratch, e->ghauth, "/login/device/code");
         Str body    = ghform(&scratch, {kv, countof(kv)});
@@ -27742,7 +27822,8 @@ static void cmdmodels(Engine *e, Arena scratch, i64 id)
                 continue;
             }
             Str more  = ep.kind==EP_CHATGPT ? chatgptheaders(e, &t, &ep, {}, 0) :
-                        ep.kind==EP_CLAUDE  ? claudeheaders(e, &t, &ep, {}, 0)
+                        ep.kind==EP_CLAUDE  ? claudeheaders(e, &t, &ep, {}, 0) :
+                        ep.kind==EP_GROK    ? grokheaders(e, &t, &ep, 0)
                                             : copilotheaders(e, &t, &ep, {}, {});
             r.headers = concat(&t, r.headers, more);
         }

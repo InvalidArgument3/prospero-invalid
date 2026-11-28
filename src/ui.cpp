@@ -16571,13 +16571,13 @@ static void drawgoogleusage(Gui *g, Arena a)
 
 static Str sessproviderkind(Gui *g, GuiSession *s, View *v)
 {
-    Str ep = v->endpoint;
-    if (!ep.len) {
-        Str mod = v->model.len ? v->model : s->model;
-        Cut c   = cut(mod, '/');
+    Str ep  = v->endpoint;  // URL when a turn has run, or empty
+    Str mod = v->model.len ? v->model : s->model;
+    if (!ep.len && mod.len) {
+        Cut c = cut(mod, '/');
         if (c.ok) {
             ep = c.head;
-        } else if (s->host && mod.len) {
+        } else if (s->host) {
             for (iz i = 0; i < s->host->confs.len; i++) {
                 GuiModel *m = &s->host->confs[i];
                 if (m->name==mod || m->id==mod) {
@@ -16586,25 +16586,44 @@ static Str sessproviderkind(Gui *g, GuiSession *s, View *v)
                 }
             }
         }
-        if (!ep.len && mod.len) {
+        if (!ep.len) {
             ep = cfgrowval(g, "model", mod, "endpoint");
         }
     }
-    if (!ep.len) {
-        return {};
-    }
-    if (s->host) {
+    if (s->host && ep.len) {
         for (iz i = 0; i < s->host->eps.len; i++) {
-            if (s->host->eps[i].name == ep && s->host->eps[i].kind.len) {
-                return s->host->eps[i].kind;
+            GuiEndpoint *e = &s->host->eps[i];
+            if ((e->name==ep || sameurl(e->url, ep)) && e->kind.len) {
+                return e->kind;
             }
         }
     }
-    Str kind = cfgrowval(g, "endpoint", ep, "kind");
-    if (kind.len) {
-        return kind;
+    if (s->host && !ep.len && mod.len) {
+        for (iz i = 0; i < s->host->eps.len; i++) {
+            GuiEndpoint *e = &s->host->eps[i];
+            for (iz j = 0; j < e->models.len; j++) {
+                if (e->models[j] == mod && e->kind.len) {
+                    return e->kind;
+                }
+            }
+        }
     }
-    return (ep=="claude" || ep=="antigravity") ? ep : Str{};
+    if (ep.len) {
+        Str kind = cfgrowval(g, "endpoint", ep, "kind");
+        if (kind.len) {
+            return kind;
+        }
+        if (sameurl(ep, epkindurl(EP_ANTIGRAVITY))) {
+            return "antigravity";
+        }
+        if (sameurl(ep, epkindurl(EP_CLAUDE))) {
+            return "claude";
+        }
+        if (ep=="claude" || ep=="antigravity") {
+            return ep;
+        }
+    }
+    return {};
 }
 
 // Compact provider usage chip in the prompt bar, with full bars on hover.
@@ -16658,7 +16677,7 @@ static void drawsignin(Gui *g, Arena a, Str name, Str kind)
     f32         sc  = g->scale;
     ImGuiStyle &st  = ImGui::GetStyle();
     GuiHost    *h   = g->main;
-    b32         cp  = kind=="copilot";
+    b32         cp  = kind=="copilot" || kind=="grok";
     b32         can = h && hostcan(h, cp ? Str("endpoint.copilot") : Str("endpoint.auth"));
     if (can && g->eplistfor!=name && !h->listid && hostlist(g, h)) {
         g->eplistfor = clone(&g->perm, name);
@@ -16692,6 +16711,10 @@ static void drawsignin(Gui *g, Arena a, Str name, Str kind)
     itemnamed(g, concat(&a, "endpoint signin ", name));
     if (why.len) {
         whytip(why);
+    } else if (kind == "grok") {
+        itemtip("Sign in through the browser, with a code, with the xAI account "
+                "whose SuperGrok or X Premium+ plan it uses, for tokens kept in "
+                "the state directory");
     } else if (cp) {
         itemtip("Sign in through the browser, with a code, with the GitHub "
                 "account whose Copilot it uses, for a token kept in the state "
@@ -16711,7 +16734,8 @@ static void drawsignin(Gui *g, Arena a, Str name, Str kind)
         ImGui::SameLine();
         b32 out = ImGui::SmallButton("Sign out");
         itemnamed(g, concat(&a, "endpoint signout ", name));
-        itemtip(cp ? "Forget the GitHub token" :
+        itemtip(kind=="grok"   ? "Forget the Grok tokens" :
+                cp             ? "Forget the GitHub token" :
                 kind=="claude" ? "Forget the Claude tokens"
                               : "Forget the ChatGPT tokens");
         if (out) {
@@ -16871,10 +16895,16 @@ static void drawcfgpage(Gui *g, Arena scratch)
     } else if (kind=="endpoint" && name.len) {
         drawapprove(g, a, kind, name);
         Str epkind = cfgepkind(g, name);
-        if (epkind=="chatgpt" || epkind=="copilot" || epkind=="claude") {
+        if (epkind=="chatgpt" || epkind=="copilot" || epkind=="claude" || epkind=="grok") {
             drawsignin(g, a, name, epkind);
         } else if (epkind == "antigravity") {
             drawantigravity(g, a, name);
+        } else if (epkind == "cursor") {
+            ImGui::PushTextWrapPos(0);
+            ImGui::TextDisabled("Cursor CLI (agent acp) over a local ACP bridge "
+                                "(default http://127.0.0.1:17844/v1). Sign in "
+                                "with `agent login` on the machine running the bridge.");
+            ImGui::PopTextWrapPos();
         } else if (epkind == "builtin") {
             bldrawpage(g, a);
         }
@@ -16983,6 +17013,8 @@ static void drawcfgadd(Gui *g, Arena scratch)
             "deepseek: DeepSeek's API, with a key",
             "openrouter: OpenRouter, many models behind one key",
             "antigravity: Google subscription, through the Antigravity CLI",
+            "grok: SuperGrok or X Premium+, signed in to your xAI account",
+            "cursor: Cursor subscription, through the Cursor CLI (agent acp)",
             "builtin: the built-in model, Gemma 4 E2B, on this computer",
         };
         static_assert(countof(kinds) == countof(epkinds), "a label for each kind");

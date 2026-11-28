@@ -110,12 +110,14 @@ enum : i32 {
     EP_DEEPSEEK,   // DeepSeek's API, an OpenAI format of its own
     EP_OPENROUTER, // OpenRouter's, many models behind one key
     EP_ANTIGRAVITY, // the Antigravity CLI over ACP, a local bridge
+    EP_GROK,       // Responses at xAI, signed in to SuperGrok / X Premium+
+    EP_CURSOR,     // Cursor CLI (agent acp) over a local ACP bridge
     EP_BUILTIN,    // the built-in model, which the desktop window runs
 };
 
 static Str const epkinds[] = {
     "openai", "anthropic", "responses", "chatgpt", "copilot", "claude",
-    "deepseek", "openrouter", "antigravity", "builtin",
+    "deepseek", "openrouter", "antigravity", "grok", "cursor", "builtin",
 };
 
 // A kind by its name, openai if unknown.
@@ -137,13 +139,14 @@ static Str epkindname(i32 kind)
 // Whether a kind speaks the Responses API.
 static b32 epresponses(i32 kind)
 {
-    return kind==EP_RESPONSES || kind==EP_CHATGPT;
+    return kind==EP_RESPONSES || kind==EP_CHATGPT || kind==EP_GROK;
 }
 
 // Whether a kind's endpoint is signed in to, with no key.
 static b32 epsigned(i32 kind)
 {
-    return kind==EP_CHATGPT || kind==EP_COPILOT || kind==EP_CLAUDE;
+    return kind==EP_CHATGPT || kind==EP_COPILOT || kind==EP_CLAUDE ||
+           kind==EP_GROK;
 }
 
 // The format a kind's requests take: its own, but a signed-in Claude
@@ -152,14 +155,15 @@ static b32 epsigned(i32 kind)
 static i32 epwire(i32 kind)
 {
     return kind==EP_CLAUDE ? EP_ANTHROPIC :
-           kind==EP_COPILOT || kind==EP_ANTIGRAVITY ? EP_OPENAI : kind;
+           kind==EP_COPILOT || kind==EP_ANTIGRAVITY || kind==EP_CURSOR ? EP_OPENAI : kind;
 }
 
 // The service a signed-in kind signs in to, for messages.
 static Str epservice(i32 kind)
 {
     return kind==EP_COPILOT ? Str("GitHub Copilot") :
-           kind==EP_CLAUDE  ? Str("Claude") : Str("ChatGPT");
+           kind==EP_CLAUDE  ? Str("Claude") :
+           kind==EP_GROK    ? Str("Grok") : Str("ChatGPT");
 }
 
 // The identity system prompt an Anthropic subscription's token is
@@ -197,6 +201,8 @@ static Str epkindurl(i32 kind)
     case EP_DEEPSEEK:  return "https://api.deepseek.com";
     case EP_OPENROUTER: return "https://openrouter.ai/api/v1";
     case EP_ANTIGRAVITY: return "http://127.0.0.1:17843/v1";
+    case EP_GROK:      return "https://api.x.ai/v1";
+    case EP_CURSOR:    return "http://127.0.0.1:17844/v1";
     case EP_RESPONSES: return "https://api.openai.com/v1";
     case EP_CHATGPT:   return "https://chatgpt.com/backend-api/codex/responses";
     case EP_COPILOT:   return "https://api.githubcopilot.com";

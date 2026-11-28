@@ -3433,11 +3433,12 @@ static Str cfgepkind(Gui *g, Str name)
 static Str epstatus(Gui *g, Arena *a, Str name, u32 *dot, Str kind)
 {
     GuiHost     *h   = g->main;
-    b32          cp  = kind=="copilot";
+    b32          cp  = kind=="copilot" || kind=="grok";
     b32          can = h && hostcan(h, cp ? Str("endpoint.copilot") : Str("endpoint.auth"));
     GuiEndpoint *ep  = 0;
-    Str          svc = cp ? Str("GitHub Copilot") :
-                       kind=="claude" ? Str("Claude") : Str("ChatGPT");
+    Str          svc = kind=="copilot" ? Str("GitHub Copilot") :
+                       kind=="claude"  ? Str("Claude") :
+                       kind=="grok"    ? Str("Grok") : Str("ChatGPT");
     for (iz i = 0; can && i < h->eps.len; i++) {
         ep = h->eps[i].name==name ? &h->eps[i] : ep;
     }
@@ -3542,7 +3543,7 @@ static void epsignin(Gui *g, Str name, Str kind)
     if (g->mcpname.len) {
         return;
     }
-    b32   device   = kind == "copilot";
+    b32   device   = kind=="copilot" || kind=="grok";
     b32   paste    = kind == "claude";
     Arena a        = newarena(g->cmdr);
     u64   back     = ++g->mcpback;
@@ -3566,8 +3567,9 @@ static void epsignin(Gui *g, Str name, Str kind)
     g->mcpname = clone(&g->perm, name);
     g->mcpep   = 1;
     g->mcpcmd  = g->nextid;
-    mcpsay(g, name, device ? Str("Asking GitHub for a code...")
-                           : Str("Asking where to sign in..."), 0);
+    mcpsay(g, name, kind=="grok"    ? Str("Asking xAI for a code...") :
+                    kind=="copilot" ? Str("Asking GitHub for a code...")
+                                    : Str("Asking where to sign in..."), 0);
     cmdsend(g, &w, a);
 }
 
