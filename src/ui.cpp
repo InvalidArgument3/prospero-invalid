@@ -18954,8 +18954,20 @@ static void updcopystr(char *to, iz cap, Str s)
     to[n] = 0;
 }
 
+#if defined(_WIN32)
+#  define UPD_ASSET "prospero.exe"
+#  define UPD_NEW   "prospero.new.exe"
+#elif defined(__linux__) && defined(__x86_64__)
+#  define UPD_ASSET "prospero-linux-x86_64"
+#  define UPD_NEW   "prospero.new"
+#endif
+
 static void updstart(Gui *g, Arena *a)
 {
+#ifndef UPD_ASSET
+    (void)g; (void)a;
+    return;
+#else
     if (upd.st==1 || upd.st==3 || upd.st==4) {
         return;
     }
@@ -18963,6 +18975,7 @@ static void updstart(Gui *g, Arena *a)
     upd.at  = os_ticks(g->os);
     upd.msg[0] = 0;
     Str out = updpath(g, a, "releases.json");
+    os_remove(g->os, *a, out);
     Spawn sp = {};
     sp.argv    = updargv(a, updapi(g, a), out, updtoken(g, a));
     sp.cwd     = userhome(g->os, a);
@@ -18975,10 +18988,15 @@ static void updstart(Gui *g, Arena *a)
         upd.st = 6;
         updcopystr(upd.msg, sizeof(upd.msg), concat(a, "cannot run curl: ", os_lasterr(g->os, a)));
     }
+#endif
 }
 
 static void updoffer(Gui *g, Arena *a)
 {
+#ifndef UPD_ASSET
+    (void)g; (void)a;
+    return;
+#else
     Str raw = {};
     {
         Read r = os_read(g->os, a, updpath(g, a, "releases.json"), 1<<20);
@@ -19002,23 +19020,29 @@ static void updoffer(Gui *g, Arena *a)
     Str url = {};
     Json *links = jsonget(jsonget(first, "assets"), "links");
     for (Json *l = links ? links->child : 0; l; l = l->next) {
-        if (jsonstr(jsonget(l, "name")) == "prospero.exe") {
+        if (jsonstr(jsonget(l, "name")) == UPD_ASSET) {
             url = jsonstr(jsonget(l, "url"));
         }
     }
     if (!url.len) {
         upd.st = 6;
-        updcopystr(upd.msg, sizeof(upd.msg), "that release has no prospero.exe");
+        updcopystr(upd.msg, sizeof(upd.msg), "that release has no " UPD_ASSET);
         return;
     }
     updcopystr(upd.tag, sizeof(upd.tag), tag);
     updcopystr(upd.url, sizeof(upd.url), url);
     upd.st = 2;
+#endif
 }
 
 static void upddownload(Gui *g, Arena *a)
 {
-    Str out = updpath(g, a, "prospero.new.exe");
+#ifndef UPD_ASSET
+    (void)g; (void)a;
+    return;
+#else
+    Str out = updpath(g, a, UPD_NEW);
+    os_remove(g->os, *a, out);
     Spawn sp = {};
     sp.argv    = updargv(a, Str{(u8*)upd.url, (iz)strnlen(upd.url, sizeof(upd.url))}, out, updtoken(g, a));
     sp.cwd     = userhome(g->os, a);
@@ -19034,6 +19058,7 @@ static void upddownload(Gui *g, Arena *a)
     }
     upd.st = 3;
     upd.at = os_ticks(g->os);
+#endif
 }
 
 // Rename the running exe aside, put the new one in its place, start it,
@@ -19041,11 +19066,21 @@ static void upddownload(Gui *g, Arena *a)
 // unlink. The old one is left as NAME.old.
 static void updinstall(Gui *g, Arena *a)
 {
+#ifndef UPD_ASSET
+    (void)g; (void)a;
+    return;
+#else
     Str exe = os_exepath(g->os, a);
-    Str neu = updpath(g, a, "prospero.new.exe");
+    Str neu = updpath(g, a, UPD_NEW);
     Str old = concat(a, exe, ".old");
     Read r  = os_read(g->os, a, neu, 1<<12);
-    if (r.err != READ_OK || r.data.len < 2 || r.data.data[0]!='M' || r.data.data[1]!='Z') {
+#if defined(_WIN32)
+    b32 okmagic = r.data.len >= 2 && r.data.data[0]=='M' && r.data.data[1]=='Z';
+#else
+    b32 okmagic = r.data.len >= 4 && r.data.data[0]==0x7f && r.data.data[1]=='E' &&
+                  r.data.data[2]=='L' && r.data.data[3]=='F';
+#endif
+    if (r.err != READ_OK || !okmagic) {
         upd.st = 6;
         updcopystr(upd.msg, sizeof(upd.msg), "the download is not an executable");
         return;
@@ -19062,6 +19097,10 @@ static void updinstall(Gui *g, Arena *a)
         updcopystr(upd.msg, sizeof(upd.msg), "cannot write the new exe");
         return;
     }
+#ifndef _WIN32
+    chmod(cstr(a, exe), 0755);
+#endif
+    os_remove(g->os, *a, neu);
     Spawn sp = {};
     sp.argv = push(a, sp.argv, exe);
     sp.cwd  = userhome(g->os, a);
@@ -19069,10 +19108,15 @@ static void updinstall(Gui *g, Arena *a)
     os_spawn(g->os, &sp, *a);
     upd.st = 5;
     g->quit = 1;
+#endif
 }
 
 static void updtick(Gui *g, Arena *a)
 {
+#ifndef UPD_ASSET
+    (void)g; (void)a;
+    return;
+#else
     if (!upd.started) {
         upd.started = 1;
         updstart(g, a);
@@ -19087,7 +19131,7 @@ static void updtick(Gui *g, Arena *a)
             updcopystr(upd.msg, sizeof(upd.msg), "no answer from the release server");
         }
     } else if (upd.st == 3) {
-        Stat st = os_stat(g->os, *a, updpath(g, a, "prospero.new.exe"));
+        Stat st = os_stat(g->os, *a, updpath(g, a, UPD_NEW));
         if (st.type==STAT_FILE && st.size > 1<<20 && now-upd.at > 1500) {
             updinstall(g, a);
         } else if (now-upd.at > 120000) {
@@ -19095,6 +19139,7 @@ static void updtick(Gui *g, Arena *a)
             updcopystr(upd.msg, sizeof(upd.msg), "the download did not arrive");
         }
     }
+#endif
 }
 
 static void updmodal(Gui *g, Arena *a)
