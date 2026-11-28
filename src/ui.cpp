@@ -16399,6 +16399,30 @@ static void drawmcp(Gui *g, Arena a, Str name)
     ImGui::PopID();
 }
 
+// An antigravity endpoint's sign-in: agy keeps its own Google account,
+// and the bridge beside the endpoint has a page for it.
+static void drawantigravity(Gui *g, Arena a, Str name)
+{
+    Str url = cfgrowval(g, "endpoint", name, "url");
+    if (!url.len) {
+        url = "http://127.0.0.1:17843/v1";
+    }
+    Str page = concat(&a, url, "/login");
+    ImGui::PushTextWrapPos(0);
+    ImGui::TextDisabled("Signed in through the Antigravity CLI, agy, which "
+                        "keeps its own Google account: set it up or sign in "
+                        "on its page.");
+    ImGui::PopTextWrapPos();
+    b32 in = ImGui::SmallButton("Sign in or set up...");
+    itemnamed(g, concat(&a, "endpoint signin ", name));
+    itemtip("Opens the local bridge's page, which shows agy's version and "
+            "whether it is signed in, with a Sign in with Google button: "
+            "agy acp --login, in the browser");
+    if (in) {
+        os_guiopenurl(g->os, a, page);
+    }
+}
+
 // A signed-in endpoint's state (kinds chatgpt, copilot or claude), Sign
 // in, and while GitHub's code waits to be entered, the code.
 static void drawsignin(Gui *g, Arena a, Str name, Str kind)
@@ -16609,6 +16633,8 @@ static void drawcfgpage(Gui *g, Arena scratch)
         Str epkind = cfgepkind(g, name);
         if (epkind=="chatgpt" || epkind=="copilot" || epkind=="claude") {
             drawsignin(g, a, name, epkind);
+        } else if (epkind == "antigravity") {
+            drawantigravity(g, a, name);
         } else if (epkind == "builtin") {
             bldrawpage(g, a);
         }
