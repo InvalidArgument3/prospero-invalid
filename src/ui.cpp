@@ -19336,7 +19336,7 @@ static void updinstall(Gui *g, Arena *a)
     Str exe = os_exepath(g->os, a);
     Str neu = updpath(g, a, UPD_NEW);
     Str old = concat(a, exe, ".old");
-    Read r  = os_read(g->os, a, neu, 1<<12);
+    Read r  = os_readat(g->os, a, neu, 0, 64);
 #if defined(_WIN32)
     b32 okmagic = r.data.len >= 2 && r.data.data[0]=='M' && r.data.data[1]=='Z';
 #else
