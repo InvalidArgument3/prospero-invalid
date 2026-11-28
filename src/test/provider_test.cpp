@@ -474,6 +474,30 @@ static void test_provider(Test *t)
                                 "\"reasoning_control\":true,\"temperature\":0.7}")), "1");
     }
 
+    // ACP external tool chunks
+    {
+        Partial *p = newpartial(a);
+        Json *j1 = jsonparse(a,
+            "{\"choices\":[{\"index\":0,\"delta\":{}}],"
+            "\"acp_tool\":{\"phase\":\"start\",\"call\":\"acp-1\",\"name\":\"read\","
+            "\"args\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}").root;
+        Chunk c1 = applychunk(p, j1, a);
+        expect(t, "acp start content", istr(a, c1.content), "1");
+        expect(t, "acp start phase", c1.acptool.phase, "start");
+        expect(t, "acp start name", c1.acptool.name, "read");
+        expect(t, "acp start call", c1.acptool.call, "acp-1");
+
+        Json *j2 = jsonparse(a,
+            "{\"choices\":[{\"index\":0,\"delta\":{}}],"
+            "\"acp_tool\":{\"phase\":\"end\",\"call\":\"acp-1\",\"status\":\"ok\","
+            "\"text\":\"done\",\"ms\":42,\"exit\":0}}").root;
+        Chunk c2 = applychunk(p, j2, a);
+        expect(t, "acp end content", istr(a, c2.content), "1");
+        expect(t, "acp end status", c2.acptool.status, "ok");
+        expect(t, "acp end ms", istr(a, c2.acptool.ms), "42");
+        expect(t, "acp end exit", istr(a, c2.acptool.hasexit && c2.acptool.exit == 0), "1");
+    }
+
     // Cycles
     {
         Cycle *c = alloc<Cycle>(a);

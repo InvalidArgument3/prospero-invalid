@@ -1136,8 +1136,22 @@ struct Delta {
     Str name;
 };
 
+struct AcpTool {
+    Str phase;   // "start", "out", "end"
+    Str call;
+    Str name;
+    Str args;
+    Str status;
+    Str text;
+    i64 ms;
+    i64 bytes;
+    i32 exit;
+    b32 hasexit;
+};
+
 struct Chunk {
     Slice<Delta> deltas;
+    AcpTool      acptool;   // external agent tool event (antigravity ACP)
     b32          content;   // text, reasoning, or arguments arrived
     b32          prefill;   // prompt_progress arrived
     b32          hidden;    // reasoning goes on unseen (anchunk)
@@ -1217,6 +1231,24 @@ static Chunk applychunk(Partial *p, Json *j, Arena *scratch)
         r.pdone   = jsonint(jsonget(pp, "processed"), 0);
         r.pcached = jsonint(jsonget(pp, "cache"), 0);
         r.pms     = jsonint(jsonget(pp, "time_ms"), -1);
+    }
+
+    Json *at = jsonget(j, "acp_tool");
+    if (at->type == JSON_OBJECT) {
+        r.acptool.phase   = jsonstr(jsonget(at, "phase"));
+        r.acptool.call    = jsonstr(jsonget(at, "call"));
+        r.acptool.name    = jsonstr(jsonget(at, "name"));
+        r.acptool.args    = jsonstr(jsonget(at, "args"));
+        r.acptool.status  = jsonstr(jsonget(at, "status"));
+        r.acptool.text    = jsonstr(jsonget(at, "text"));
+        r.acptool.ms      = jsonint(jsonget(at, "ms"), 0);
+        r.acptool.bytes   = jsonint(jsonget(at, "bytes"), 0);
+        Json *ex          = jsonget(at, "exit");
+        r.acptool.hasexit = ex->type == JSON_NUMBER;
+        r.acptool.exit    = (i32)jsonint(ex, 0);
+        if (r.acptool.phase.len) {
+            r.content = 1;
+        }
     }
 
     Json *u = jsonget(j, "usage");

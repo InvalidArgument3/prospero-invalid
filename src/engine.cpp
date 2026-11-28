@@ -4039,6 +4039,40 @@ static b32 onchunk(Session *s, Arena scratch, Json *j)
             arm(s, T_PROGRESS, ep->progress);
         }
     }
+    if (c.acptool.phase.len && s->purpose == REQ_CHAT) {
+        AcpTool *a = &c.acptool;
+        if (a->phase == "start") {
+            Buf   b(&scratch, 512 + a->args.len + s->cwd.len);
+            EvOut w = sbegin(s, &b, EV_TOOLSTART);
+            putstrkey(&w.json, "call", a->call);
+            putstrkey(&w.json, "name", a->name);
+            putstrkey(&w.json, "args", a->args);
+            putstrkey(&w.json, "cwd", s->cwd);
+            putkey(&w.json, "remote");
+            putbool(&w.json, 1);
+            ssend(s, &w);
+        } else if (a->phase == "out") {
+            Buf   b(&scratch, 256 + a->text.len);
+            EvOut w = sbegin(s, &b, EV_TOOLOUT);
+            putstrkey(&w.json, "call", a->call);
+            putstrkey(&w.json, "tail", a->text);
+            putintkey(&w.json, "bytes", a->bytes);
+            ssend(s, &w);
+        } else if (a->phase == "end") {
+            Buf   b(&scratch, 512 + a->text.len);
+            EvOut w = sbegin(s, &b, EV_TOOLEND);
+            putstrkey(&w.json, "call", a->call);
+            putstrkey(&w.json, "status", a->status.len ? a->status : Str("ok"));
+            if (a->hasexit) {
+                putintkey(&w.json, "exit", a->exit);
+            }
+            putstrkey(&w.json, "text", a->text);
+            putintkey(&w.json, "ms", a->ms);
+            putkey(&w.json, "remote");
+            putbool(&w.json, 1);
+            ssend(s, &w);
+        }
+    }
     for (iz i = 0; i < c.deltas.len; i++) {
         Delta *d = &c.deltas[i];
         if (s->purpose == REQ_CHAT) {
@@ -22542,6 +22576,9 @@ static void replaytools(Session *s, Arena scratch, EvRec *r)
     Str   call = jsonstr(jsonget(j, "call"));
     switch (r->ev) {
     case EV_TOOLSTART: {
+        if (jsonflag(jsonget(j, "remote"), 0) || startswith(call, "acp-")) {
+            break;  // external agent's tool, for the view only
+        }
         CallMark k = {clone(&s->perm, call), r->seq, s->turn};
         s->marks = push(&s->perm, s->marks, k);
     } break;
@@ -23014,6 +23051,10 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             }
             break;
         case EV_TOOLEND:
+            if (jsonflag(jsonget(j, "remote"), 0) ||
+                    startswith(jsonstr(jsonget(j, "call")), "acp-")) {
+                break;  // external agent's tool, for the view only
+            }
             m.role   = ROLE_TOOL;
             m.callid = clone(&s->perm, jsonstr(jsonget(j, "call")));
             m.text   = clone(&s->perm, jsonstr(jsonget(j, "text")));
