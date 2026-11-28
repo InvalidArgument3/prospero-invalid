@@ -199,6 +199,19 @@ as, or of the request's `Copilot-Integration-Id`. `integration_id` in
 the endpoint's section sends that header, naming the product, likewise
 at your own risk. Prospero sends none of its own.
 
+`kind = antigravity` uses a Google AI Pro/Ultra subscription through
+Google's own Antigravity CLI, `agy`, over the Agent Client Protocol: a
+small local bridge (`tools/antigravity-bridge`, the ACP server on
+127.0.0.1:17843) runs `agy acp` in the session's own directory, and
+Prospero talks to it as an OpenAI-format endpoint. The agent in that
+session is agy: it reads and writes the files, runs its commands, and
+reports back, so Prospero's own tools and approvals do not apply there.
+The bridge must be running; it autostarts. Its URL is filled in:
+
+    [endpoint antigravity]
+    kind = antigravity
+    url = http://127.0.0.1:17843/v1
+
 `kind = deepseek` and `kind = openrouter` are their own services'
 APIs, with the URL filled in and a key required: DeepSeek at
 <https://api.deepseek.com>, whose `DEEPSEEK_API_KEY` goes in `key =

@@ -16716,6 +16716,7 @@ static void drawcfgadd(Gui *g, Arena scratch)
             "claude: Claude Pro or Max, signed in to your account",
             "deepseek: DeepSeek's API, with a key",
             "openrouter: OpenRouter, many models behind one key",
+            "antigravity: Google subscription, through the Antigravity CLI",
             "builtin: the built-in model, Gemma 4 E2B, on this computer",
         };
         static_assert(countof(kinds) == countof(epkinds), "a label for each kind");

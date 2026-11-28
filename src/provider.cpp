@@ -109,12 +109,13 @@ enum : i32 {
     EP_CLAUDE,     // Messages at Anthropic, signed in to Claude Pro/Max
     EP_DEEPSEEK,   // DeepSeek's API, an OpenAI format of its own
     EP_OPENROUTER, // OpenRouter's, many models behind one key
+    EP_ANTIGRAVITY, // the Antigravity CLI over ACP, a local bridge
     EP_BUILTIN,    // the built-in model, which the desktop window runs
 };
 
 static Str const epkinds[] = {
     "openai", "anthropic", "responses", "chatgpt", "copilot", "claude",
-    "deepseek", "openrouter", "builtin",
+    "deepseek", "openrouter", "antigravity", "builtin",
 };
 
 // A kind by its name, openai if unknown.
@@ -151,7 +152,7 @@ static b32 epsigned(i32 kind)
 static i32 epwire(i32 kind)
 {
     return kind==EP_CLAUDE ? EP_ANTHROPIC :
-           kind==EP_COPILOT ? EP_OPENAI : kind;
+           kind==EP_COPILOT || kind==EP_ANTIGRAVITY ? EP_OPENAI : kind;
 }
 
 // The service a signed-in kind signs in to, for messages.
@@ -195,6 +196,7 @@ static Str epkindurl(i32 kind)
     case EP_CLAUDE:    return "https://api.anthropic.com";
     case EP_DEEPSEEK:  return "https://api.deepseek.com";
     case EP_OPENROUTER: return "https://openrouter.ai/api/v1";
+    case EP_ANTIGRAVITY: return "http://127.0.0.1:17843/v1";
     case EP_RESPONSES: return "https://api.openai.com/v1";
     case EP_CHATGPT:   return "https://chatgpt.com/backend-api/codex/responses";
     case EP_COPILOT:   return "https://api.githubcopilot.com";

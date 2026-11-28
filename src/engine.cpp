@@ -2831,6 +2831,16 @@ static b32 startreq(Session *s, Arena scratch, Endpoint *ep, Str method,
     } else if (ep->kind==EP_COPILOT && !ep->relay.len) {
         Str more  = copilotheaders(e, &scratch, ep, s->sid, cphint(s));
         r.headers = concat(&scratch, r.headers, more);
+    } else if (ep->kind==EP_ANTIGRAVITY && !ep->relay.len) {
+        // The ACP bridge runs agy in this session's directory, and
+        // keeps one of its own sessions for each of ours
+        Buf h(&scratch, 128 + s->cwd.len + s->sid.len);
+        print(&h, "X-Prospero-Cwd: ");
+        print(&h, s->cwd);
+        print(&h, "\r\nX-Prospero-Session: ");
+        print(&h, s->sid);
+        print(&h, "\r\n");
+        r.headers = concat(&scratch, r.headers, finish(&h));
     }
     r.body      = body;
     r.connectms = ep->connectms;
