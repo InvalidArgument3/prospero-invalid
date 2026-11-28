@@ -46,8 +46,8 @@ before_script:
   # build itself needs no network. Cached between runs.
   - |
     unpack_source() {
+      mkdir -p dist work
       python3 -I tools/dist.py --cache .deps -o dist/src.tar.gz "$CI_COMMIT_SHA"
-      mkdir -p work
       tar xzf dist/src.tar.gz -C work
     }
   # CMake 4.4.5, as tools/linuxgui/install.sh installs it (Ubuntu's 3.22
