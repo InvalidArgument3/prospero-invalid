@@ -16399,6 +16399,8 @@ static void drawmcp(Gui *g, Arena a, Str name)
     ImGui::PopID();
 }
 
+static void drawgoogleusage(Gui *g, Arena a);
+
 // An antigravity endpoint's sign-in: agy keeps its own Google account,
 // and the bridge beside the endpoint has a page for it.
 static void drawantigravity(Gui *g, Arena a, Str name)
@@ -16421,6 +16423,87 @@ static void drawantigravity(Gui *g, Arena a, Str name)
     if (in) {
         os_guiopenurl(g->os, a, page);
     }
+    drawgoogleusage(g, a);
+}
+
+// Plan usage the local bridge wrote: <state>/usage/FILE. Read at most
+// every few seconds; the bridge refreshes the file on its own clock.
+static Json *usagejson(Gui *g, Arena a, Str file)
+{
+    Str  path = join(&a, join(&a, g->statedir, "usage"), file);
+    Read r    = os_read(g->os, &a, path, 1<<16);
+    if (r.err != READ_OK) {
+        return 0;
+    }
+    Json *root = jsonparse(&a, r.data).root;
+    return root && root->type==JSON_OBJECT ? root : 0;
+}
+
+static Str usageclock(Arena a, Str iso)
+{
+    // 2026-11-28T11:39:59Z, or with an offset: the time, in UTC
+    return iso.len >= 16 && iso.data[10]=='T' ? Str{iso.data+11, 5} : Str{};
+}
+
+static void usagebars(Gui *g, Arena a, Str title, Json *d, b32 single)
+{
+    if (!d || d->type!=JSON_OBJECT) {
+        return;
+    }
+    ImGui::Spacing();
+    ImGui::PushTextWrapPos(0);
+    ImGui::TextDisabled("%s", cstr0(&a, title));
+    ImGui::PopTextWrapPos();
+    for (i32 i = 0; i < (single ? 1 : 2); i++) {
+        Json *w = single ? d : jsonget(d, i==0 ? Str("five_hour") : Str("seven_day"));
+        if (!w || w->type!=JSON_OBJECT) {
+            continue;
+        }
+        f32  pct   = (f32)jsonfloat(jsonget(w, "pct"), 0);
+        Str  reset = single ? jsonstr(jsonget(w, "reset")) : jsonstr(jsonget(w, "resets"));
+        Str  at    = usageclock(a, reset);
+        Str  label = single ? jsonstr(jsonget(d, "model"))
+                    : i==0 ? Str("5-hour limit") : Str("Weekly, all models");
+        if (!label.len) {
+            label = "Usage";
+        }
+        ImGui::Text("%s", cstr0(&a, label));
+        ImGui::SameLine();
+        ImGui::TextDisabled("%.0f%% used", pct);
+        ImGui::ProgressBar(pct <= 0 ? 0.0f : pct >= 100 ? 1.0f : pct/100.0f,
+                           ImVec2(-1, 3*g->scale), "");
+        if (at.len) {
+            ImGui::TextDisabled("Resets %s UTC", cstr0(&a, at));
+        }
+    }
+}
+
+// The Claude plan's limits, from claude.json.
+static void drawclaudeusage(Gui *g, Arena a)
+{
+    static i64 at = 0;
+    static Json *cached = 0;
+    i64 now = os_ticks(g->os);
+    if (!cached || now-at > 5*1000) {
+        cached = usagejson(g, a, "claude.json");
+        at     = now;
+    }
+    Json *d = cached ? jsonget(cached, "data") : 0;
+    usagebars(g, a, "Claude usage limits", d, 0);
+}
+
+// Antigravity's, from google.json.
+static void drawgoogleusage(Gui *g, Arena a)
+{
+    static i64 at = 0;
+    static Json *cached = 0;
+    i64 now = os_ticks(g->os);
+    if (!cached || now-at > 5*1000) {
+        cached = usagejson(g, a, "google.json");
+        at     = now;
+    }
+    Json *d = cached ? jsonget(cached, "data") : 0;
+    usagebars(g, a, "Antigravity usage limits", d, 1);
 }
 
 // A signed-in endpoint's state (kinds chatgpt, copilot or claude), Sign
@@ -16500,6 +16583,7 @@ static void drawsignin(Gui *g, Arena a, Str name, Str kind)
         if (lim) {
             os_guiopenurl(g->os, a, "http://127.0.0.1:17843/claude");
         }
+        drawclaudeusage(g, a);
     }
     if (g->mcpep && g->mcpname==name && kind=="claude" && !g->mcpcmd) {
         // Claude's page shows the code, for this to finish the sign-in
