@@ -15276,7 +15276,9 @@ static Str mcprandom(Engine *e, Arena *a, i32 words)
 static void mcpauthgo(Engine *e, Arena scratch, McpAuth *x)
 {
     x->verifier = mcprandom(e, &x->arena, 4);  // 43 characters
-    x->state    = mcprandom(e, &x->arena, 2);
+    // Claude's authorize refuses a state shorter than its own: 32 random
+    // bytes, base64url, 43 characters
+    x->state    = mcprandom(e, &x->arena, x->epkind==EP_CLAUDE ? 4 : 2);
     x->stage    = MCPAUTH_WAIT;
     x->by       = os_ticks(e->os) + 10*60*SEC;
     Str url     = mcpauthurl(&scratch, x, mcpchallenge(&scratch, x->verifier));
