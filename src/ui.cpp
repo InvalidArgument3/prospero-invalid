@@ -16490,6 +16490,17 @@ static void drawsignin(Gui *g, Arena a, Str name, Str kind)
             mcpcmd(g, CMD_EPLOGOUT, name);
         }
     }
+    if (kind == "claude") {
+        ImGui::SameLine();
+        b32 lim = ImGui::SmallButton("Usage limits...");
+        itemnamed(g, concat(&a, "endpoint usage ", name));
+        itemtip("Opens the local bridge's page with the plan's 5-hour and "
+                "weekly usage: what Anthropic's own usage API reports for "
+                "this sign-in");
+        if (lim) {
+            os_guiopenurl(g->os, a, "http://127.0.0.1:17843/claude");
+        }
+    }
     if (g->mcpep && g->mcpname==name && kind=="claude" && !g->mcpcmd) {
         // Claude's page shows the code, for this to finish the sign-in
         ImGui::Spacing();
