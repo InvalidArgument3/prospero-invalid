@@ -8186,6 +8186,18 @@ static void drawprompt(Gui *g)
         g->promptfocus = 1;
     }
 
+    // Alt+Enter while busy: interrupt the running turn and send immediately
+    b32 interrupt = 0;
+    if (active && !editing && can && v->busy &&
+            (ImGui::IsKeyChordPressed(ImGuiMod_Alt | ImGuiKey_Enter) ||
+             ImGui::IsKeyChordPressed(ImGuiMod_Alt | ImGuiKey_KeypadEnter))) {
+        ImGui::SetKeyOwner(ImGuiKey_Enter, ImGui::GetID("##interruptsend"),
+                           ImGuiInputFlags_LockThisFrame);
+        ImGui::SetKeyOwner(ImGuiKey_KeypadEnter, ImGui::GetID("##interruptsend"),
+                           ImGuiInputFlags_LockThisFrame);
+        interrupt = 1;
+    }
+
     // Its buttons, icons in two columns beside it
     f32 bw = 1.5f*ImGui::GetFrameHeight();
     ImVec2 size = v2(ImGui::GetContentRegionAvail().x - 2*bw - 2*ImGui::GetStyle().ItemSpacing.x,
@@ -8418,9 +8430,9 @@ static void drawprompt(Gui *g)
             : waits==WAITS_ASK      ? "Steer: send to the running turn, which the agent reads "
                                       "once you answer what it asks (Enter)"
             : v->paused             ? "Steer: send to the paused turn, which the agent reads "
-                                      "once it resumes (Enter)"
+                                      "once it resumes (Enter; Alt+Enter to interrupt & send)"
                                     : "Steer: send to the running turn, which the agent reads "
-                                      "at its next step (Enter)");
+                                      "at its next step (Enter; Alt+Enter to interrupt & send)");
     ImGui::EndDisabled();
     ImGui::SameLine();
     if (g->sess) {
@@ -8514,6 +8526,24 @@ static void drawprompt(Gui *g)
                     : concat(&a, concat(&a, Str("Terminal: its shell in its folder, in the "
                                                 "Terminal pane ("), termkey(g, &a, 0)), Str(")")));
     }
+    {
+        b32 canint = can && !editing && v->busy && trim(draftstr(s)).len > 0;
+        ImGui::BeginDisabled(!canint);
+        if (canint) {
+            ImGui::PushStyleColor(ImGuiCol_Text, g->pal->amber);
+        }
+        if (ImGui::Button(ICON_SEND "##interrupt", v2(bw, 0))) {
+            interrupt = 1;
+        }
+        if (canint) {
+            ImGui::PopStyleColor();
+        }
+        ImGui::EndDisabled();
+        itemnamed(g, "interrupt");
+        axname(g, Str("Interrupt and send"));
+        whytip(v->busy ? Str("Interrupt & send: cancel the running turn and send now (Alt+Enter)")
+                       : Str("Interrupt & send (Alt+Enter): nothing runs now"));
+    }
     if (s->hist) {
         // Which of the session's messages the box holds: oldest is 1
         i32 m = histcount(v);
@@ -8529,12 +8559,12 @@ static void drawprompt(Gui *g)
         g->histshown = s->hist;
     }
     ImGui::EndGroup();
-    if (send && can && !editing) {
+    if ((send || interrupt) && can && !editing) {
         Str   p  = trim(draftstr(s));
         Slash sl = parseslash(p);
         Slash sk = parseskill(p, s->skills);
         // A plan waiting (keepplanning): a message sent answers it, after
-        i32   pk = v->busy ? planask(v) : -1;
+        i32   pk = v->busy && !interrupt ? planask(v) : -1;
         Str   pr = pk>=0 ? clone(&a, v->msgs[pk].tool->req) : Str{};
         b32   kept = 0;
         if (sl.cmd) {
@@ -8542,12 +8572,18 @@ static void drawprompt(Gui *g)
         } else if (s->fetchid && p.len) {
             setnote(g, s, concat(&a, concat(&a, "wait for ", s->fetchskill), " to be fetched"), 1);
         } else if (sk.skill.len && hostcap(s->host, "skills")) {
+            if (interrupt && v->busy) {
+                guicancel(g, g->sess);
+            }
             draftdone(&s->dclock);
             guiskillgo(g, s, sk.skill, sk.arg, p);
             draftput(g, s, "");
         } else if (s->att && s->att->state!=ATT_IDLE) {
             setnote(g, s, "wait for the images being sent", 1);
         } else if (s->att && s->att->len) {
+            if (interrupt && v->busy) {
+                guicancel(g, g->sess);
+            }
             // A token deleted from the box takes its attachment with it, so
             // the message sent and the box cannot disagree
             mentionreconcile(g, a, s, p);
@@ -8556,8 +8592,11 @@ static void drawprompt(Gui *g)
             attachsend(g, s, p);
             draftput(g, s, "");
         } else if (p.len) {
+            if (interrupt && v->busy) {
+                guicancel(g, g->sess);
+            }
             draftdone(&s->dclock);  // the prompt clears the engine's draft
-            guiprompt(g, p);
+            guiprompt(g, p, interrupt);
             draftput(g, s, "");
             s->note      = {};  // sent: no note, fixed or not
             s->notefixed = 0;

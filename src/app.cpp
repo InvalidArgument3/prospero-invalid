@@ -4789,8 +4789,8 @@ static Slice<Str> mentionrefs(Arena *, Gui *, GuiSession *, Str text);
 static void mentionputrefs(JsonOut *, Slice<Str> refs);
 
 // Send text to the current session: a prompt, or a steer while its turn
-// runs.
-static void guiprompt(Gui *g, Str text)
+// runs (unless forceprompt, after an interrupt).
+static void guiprompt(Gui *g, Str text, b32 forceprompt = 0)
 {
     GuiSession *s = g->sess;
     if (!s || !s->view || !text.len) {
@@ -4799,7 +4799,7 @@ static void guiprompt(Gui *g, Str text)
     Arena      a    = newarena(g->cmdr);
     Slice<Str> refs = mentionrefs(&a, g, s, text);  // before b, which grows
     Buf        b(&a, 256 + text.len + 32*refs.len);
-    EvOut      w = cmdopen(g, &b, s->view->busy ? CMD_STEER : CMD_PROMPT, s);
+    EvOut      w = cmdopen(g, &b, (s->view->busy && !forceprompt) ? CMD_STEER : CMD_PROMPT, s);
     s->stick = 1;  // to see the reply
     putkey(&w.json, "text");
     putstr(&w.json, text);
