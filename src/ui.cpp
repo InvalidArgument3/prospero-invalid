@@ -3980,6 +3980,8 @@ static b32 drawbranch(Gui *g, Arena *a, GuiSession *s, f32 end, b32 lead)
 // begins, each followed on the line. A subagent's mode is its parent's,
 // unless that is not here: then a chip for Plan or Bypass, if either.
 // Its shell is its parent's too.
+static b32 drawusagechip(Gui *g, Arena a, GuiSession *s, View *v);
+
 static void drawsesspicks(Gui *g, Arena a, GuiSession *s, View *v)
 {
     b32 picks = (!v->parent.len || v->remote) && hostcap(s->host, "plan");
@@ -4016,6 +4018,9 @@ static void drawsesspicks(Gui *g, Arena a, GuiSession *s, View *v)
         ImGui::SameLine();
     }
     if ((!sessparent(s).len || sessside(s).len) && drawshellpick(g, a, s, v)) {
+        ImGui::SameLine();
+    }
+    if (drawusagechip(g, a, s, v)) {
         ImGui::SameLine();
     }
 }
@@ -16475,35 +16480,71 @@ static Str usageclock(Arena a, Str iso)
     return iso.len >= 16 && iso.data[10]=='T' ? Str{iso.data+11, 5} : Str{};
 }
 
-static void usagebars(Gui *g, Arena a, Str title, Json *d, b32 single)
+struct UsageBar {
+    f32  pct;
+    char label[64];
+    char reset[16];
+};
+
+struct UsageSnap {
+    i64      at;
+    b32      ok;
+    i32      nbars;
+    UsageBar bars[2];
+};
+
+static UsageSnap claudeusage;
+static UsageSnap googleusage;
+
+static void readusage(Gui *g, Arena a, UsageSnap *u, Str file, b32 single)
 {
-    if (!d || d->type!=JSON_OBJECT) {
+    i64 now = os_ticks(g->os);
+    if (u->at && now - u->at < 5*1000000) {
         return;
     }
-    ImGui::Spacing();
-    ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("%s", cstr0(&a, title));
-    ImGui::PopTextWrapPos();
+    u->at    = now;
+    u->ok    = 0;
+    u->nbars = 0;
+    Json *root = usagejson(g, a, file);
+    Json *d    = root ? jsonget(root, "data") : 0;
+    if (!d || d->type != JSON_OBJECT) {
+        return;
+    }
     for (i32 i = 0; i < (single ? 1 : 2); i++) {
         Json *w = single ? d : jsonget(d, i==0 ? Str("five_hour") : Str("seven_day"));
-        if (!w || w->type!=JSON_OBJECT) {
+        if (!w || w->type != JSON_OBJECT) {
             continue;
         }
-        f32  pct   = (f32)jsonfloat(jsonget(w, "pct"), 0);
-        Str  reset = single ? jsonstr(jsonget(w, "reset")) : jsonstr(jsonget(w, "resets"));
-        Str  at    = usageclock(a, reset);
-        Str  label = single ? jsonstr(jsonget(d, "model"))
-                    : i==0 ? Str("5-hour limit") : Str("Weekly, all models");
+        UsageBar *b = &u->bars[u->nbars++];
+        b->pct      = (f32)jsonfloat(jsonget(w, "pct"), 0);
+        Str reset   = single ? jsonstr(jsonget(w, "reset")) : jsonstr(jsonget(w, "resets"));
+        Str at      = usageclock(a, reset);
+        Str label   = single ? jsonstr(jsonget(d, "model"))
+                     : i==0 ? Str("5-hour limit") : Str("Weekly, all models");
         if (!label.len) {
             label = "Usage";
         }
-        ImGui::Text("%s", cstr0(&a, label));
+        snprintf(b->label, sizeof(b->label), "%.*s", (int)label.len, label.cdata);
+        snprintf(b->reset, sizeof(b->reset), "%.*s", (int)at.len, at.cdata);
+    }
+    u->ok = u->nbars > 0;
+}
+
+static void drawusagebars(Gui *g, char const *title, UsageSnap *u, f32 barw)
+{
+    if (!u->ok) {
+        return;
+    }
+    ImGui::TextDisabled("%s", title);
+    for (i32 i = 0; i < u->nbars; i++) {
+        UsageBar *b = &u->bars[i];
+        ImGui::TextUnformatted(b->label);
         ImGui::SameLine();
-        ImGui::TextDisabled("%.0f%% used", pct);
-        ImGui::ProgressBar(pct <= 0 ? 0.0f : pct >= 100 ? 1.0f : pct/100.0f,
-                           ImVec2(-1, 3*g->scale), "");
-        if (at.len) {
-            ImGui::TextDisabled("Resets %s UTC", cstr0(&a, at));
+        ImGui::TextDisabled("%.0f%% used", b->pct);
+        ImGui::ProgressBar(b->pct <= 0 ? 0.0f : b->pct >= 100 ? 1.0f : b->pct/100.0f,
+                           ImVec2(barw, 3*g->scale), "");
+        if (b->reset[0]) {
+            ImGui::TextDisabled("Resets %s UTC", b->reset);
         }
     }
 }
@@ -16511,29 +16552,103 @@ static void usagebars(Gui *g, Arena a, Str title, Json *d, b32 single)
 // The Claude plan's limits, from claude.json.
 static void drawclaudeusage(Gui *g, Arena a)
 {
-    static i64 at = 0;
-    static Json *cached = 0;
-    i64 now = os_ticks(g->os);
-    if (!cached || now-at > 5*1000) {
-        cached = usagejson(g, a, "claude.json");
-        at     = now;
+    readusage(g, a, &claudeusage, "claude.json", 0);
+    if (claudeusage.ok) {
+        ImGui::Spacing();
+        drawusagebars(g, "Claude usage limits", &claudeusage, -1);
     }
-    Json *d = cached ? jsonget(cached, "data") : 0;
-    usagebars(g, a, "Claude usage limits", d, 0);
 }
 
 // Antigravity's, from google.json.
 static void drawgoogleusage(Gui *g, Arena a)
 {
-    static i64 at = 0;
-    static Json *cached = 0;
-    i64 now = os_ticks(g->os);
-    if (!cached || now-at > 5*1000) {
-        cached = usagejson(g, a, "google.json");
-        at     = now;
+    readusage(g, a, &googleusage, "google.json", 1);
+    if (googleusage.ok) {
+        ImGui::Spacing();
+        drawusagebars(g, "Antigravity usage limits", &googleusage, -1);
     }
-    Json *d = cached ? jsonget(cached, "data") : 0;
-    usagebars(g, a, "Antigravity usage limits", d, 1);
+}
+
+static Str sessproviderkind(Gui *g, GuiSession *s, View *v)
+{
+    Str ep = v->endpoint;
+    if (!ep.len) {
+        Str mod = v->model.len ? v->model : s->model;
+        Cut c   = cut(mod, '/');
+        if (c.ok) {
+            ep = c.head;
+        } else if (s->host && mod.len) {
+            for (iz i = 0; i < s->host->confs.len; i++) {
+                GuiModel *m = &s->host->confs[i];
+                if (m->name==mod || m->id==mod) {
+                    ep = m->endpoint;
+                    break;
+                }
+            }
+        }
+        if (!ep.len && mod.len) {
+            ep = cfgrowval(g, "model", mod, "endpoint");
+        }
+    }
+    if (!ep.len) {
+        return {};
+    }
+    if (s->host) {
+        for (iz i = 0; i < s->host->eps.len; i++) {
+            if (s->host->eps[i].name == ep && s->host->eps[i].kind.len) {
+                return s->host->eps[i].kind;
+            }
+        }
+    }
+    Str kind = cfgrowval(g, "endpoint", ep, "kind");
+    if (kind.len) {
+        return kind;
+    }
+    return (ep=="claude" || ep=="antigravity") ? ep : Str{};
+}
+
+// Compact provider usage chip in the prompt bar, with full bars on hover.
+static b32 drawusagechip(Gui *g, Arena a, GuiSession *s, View *v)
+{
+    Str kind = sessproviderkind(g, s, v);
+    UsageSnap  *u     = 0;
+    char const *title = 0;
+    if (kind == "claude") {
+        readusage(g, a, &claudeusage, "claude.json", 0);
+        u     = &claudeusage;
+        title = "Claude usage limits";
+    } else if (kind == "antigravity") {
+        readusage(g, a, &googleusage, "google.json", 1);
+        u     = &googleusage;
+        title = "Antigravity usage limits";
+    } else {
+        return 0;
+    }
+    if (!u->ok) {
+        return 0;
+    }
+    f32 hi = u->bars[0].pct;
+    if (u->nbars > 1 && u->bars[1].pct > hi) {
+        hi = u->bars[1].pct;
+    }
+    u32 col = hi >= 90 ? g->pal->bad :
+              hi >= 75 ? g->pal->amber : ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    char txt[32];
+    if (u->nbars > 1) {
+        snprintf(txt, sizeof(txt), "%.0f%% / %.0f%%", u->bars[0].pct, u->bars[1].pct);
+    } else {
+        snprintf(txt, sizeof(txt), "%.0f%%", u->bars[0].pct);
+    }
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushStyleColor(ImGuiCol_Text, col);
+    ImGui::TextUnformatted(txt);
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) {
+        ImGui::BeginTooltip();
+        drawusagebars(g, title, u, 220*g->scale);
+        ImGui::EndTooltip();
+    }
+    return 1;
 }
 
 // A signed-in endpoint's state (kinds chatgpt, copilot or claude), Sign
@@ -18868,24 +18983,45 @@ static void drawlayoutdialogs(Gui *g)
 }
 
 // Updates: the fork's newest release, fetched with curl, and the exe
-// replaced in place. State only, no threads: curl writes files, and the
-// frame loop watches for them.
+// replaced in place. State only, no threads: curl writes files, its exit
+// arrives on edbox (updexit), and the frame loop tracks download progress.
+enum {
+    APPUPD_IDLE = 0,
+    APPUPD_CHECKING,
+    APPUPD_OFFERED,
+    APPUPD_DOWNLOADING,
+    APPUPD_UPTODATE,
+    APPUPD_DONE,
+    APPUPD_FAILED,
+};
+
 struct Upd {
-    i32 st;          // 0 idle, 1 checking, 2 offered, 3 downloading,
-                     // 4 installing, 5 done, 6 failed
-    i64 at;
-    b32 started;
-    char tag[64];
-    char url[512];
-    char msg[256];
+    i32   st;
+    b32   started;
+    b32   manual;
+    b32   open;
+    Proc *proc;
+    i64   seq;
+    i64   procid;
+    b32   procdone;
+    i32   proccode;
+    i64   got;
+    i64   total;
+    char  tag[64];
+    char  url[512];
+    char  msg[256];
 };
 static Upd upd;
 
-static Slice<Str> updargv(Arena *a, Str url, Str out, Str token)
+static Slice<Str> updargv(Arena *a, Str url, Str out, Str hdr, Str token)
 {
     Slice<Str> av = {};
     av = push(a, av, Str("curl"));
     av = push(a, av, Str("-fsSL"));
+    if (hdr.len) {
+        av = push(a, av, Str("-D"));
+        av = push(a, av, hdr);
+    }
     if (token.len) {
         av = push(a, av, Str("-H"));
         av = push(a, av, concat(a, "PRIVATE-TOKEN: ", token));
@@ -18954,6 +19090,75 @@ static void updcopystr(char *to, iz cap, Str s)
     to[n] = 0;
 }
 
+static void updclearproc(Gui *g)
+{
+    if (upd.proc) {
+        os_procfree(g->os, upd.proc);
+        upd.proc = 0;
+    }
+    upd.procid   = 0;
+    upd.procdone = 0;
+    upd.proccode = 0;
+}
+
+static b32 updexit(Gui *g, i64 id, i32 code)
+{
+    if (!upd.proc || id != upd.procid) {
+        return 0;
+    }
+    upd.procdone = 1;
+    upd.proccode = code;
+    scheddirty(&g->sched);
+    return 1;
+}
+
+static i64 updcontentlen(Gui *g, Arena *a, Str path)
+{
+    Read r = os_read(g->os, a, path, 1<<16);
+    if (r.err != READ_OK || !r.data.len) {
+        return 0;
+    }
+    i64 len = 0;
+    Str rest = r.data;
+    while (rest.len) {
+        Cut line = cut(rest, '\n');
+        rest = line.tail;
+        Str s = trim(line.head);
+        if (s.len > 15 && equalfold(Str{s.data, 15}, Str("content-length:"))) {
+            Int v = parseint(trim(cuthead(s, 15)));
+            if (v.ok && v.val > 0) {
+                len = v.val;
+            }
+        }
+    }
+    return len;
+}
+
+static Str updlogmsg(Gui *g, Arena *a, Str logpath, Str fallback, i32 code)
+{
+    Read r = os_read(g->os, a, logpath, 1<<14);
+    Str  s = r.err==READ_OK ? trim(r.data) : Str{};
+    if (s.len) {
+        // Last non-empty line of curl stderr
+        Str last = s;
+        while (s.len) {
+            Cut c = cut(s, '\n');
+            Str t = trim(c.head);
+            if (t.len) {
+                last = t;
+            }
+            s = c.tail;
+        }
+        return last;
+    }
+    if (!code) {
+        return fallback;
+    }
+    char buf[32];
+    i32  n = snprintf(buf, sizeof(buf), " (exit %d)", (int)code);
+    return concat(a, fallback, Str{(u8 *)buf, n > 0 ? n : 0});
+}
+
 #if defined(_WIN32)
 #  define UPD_ASSET "prospero.exe"
 #  define UPD_NEW   "prospero.new.exe"
@@ -18962,32 +19167,47 @@ static void updcopystr(char *to, iz cap, Str s)
 #  define UPD_NEW   "prospero.new"
 #endif
 
-static void updstart(Gui *g, Arena *a)
+static void updstart(Gui *g, Arena *a, b32 manual)
 {
 #ifndef UPD_ASSET
     (void)g; (void)a;
+    if (manual) {
+        upd.st   = APPUPD_FAILED;
+        upd.open = 1;
+        updcopystr(upd.msg, sizeof(upd.msg), "auto-update is not supported on this platform");
+    }
     return;
 #else
-    if (upd.st==1 || upd.st==3 || upd.st==4) {
+    if (upd.st==APPUPD_CHECKING || upd.st==APPUPD_DOWNLOADING) {
+        if (manual) {
+            upd.manual = 1;
+            upd.open   = 1;
+        }
         return;
     }
-    upd.st  = 1;
-    upd.at  = os_ticks(g->os);
+    updclearproc(g);
+    upd.st     = APPUPD_CHECKING;
+    upd.manual = manual;
+    upd.open   = manual;
     upd.msg[0] = 0;
     Str out = updpath(g, a, "releases.json");
     os_remove(g->os, *a, out);
     Spawn sp = {};
-    sp.argv    = updargv(a, updapi(g, a), out, updtoken(g, a));
-    sp.cwd     = userhome(g->os, a);
-    sp.env     = guienv(g, a);
-    sp.outpath = concat(a, out, ".log");
+    sp.argv     = updargv(a, updapi(g, a), out, {}, updtoken(g, a));
+    sp.cwd      = userhome(g->os, a);
+    sp.env      = guienv(g, a);
+    sp.outpath  = concat(a, out, ".log");
     sp.maxbytes = 1<<16;
-    sp.mbox    = g->edbox;
-    sp.id      = ++g->edid;
-    if (!os_spawn(g->os, &sp, *a)) {
-        upd.st = 6;
+    sp.mbox     = g->edbox;
+    sp.id       = -(++upd.seq);
+    upd.proc = os_spawn(g->os, &sp, *a);
+    if (!upd.proc) {
+        upd.st = manual ? APPUPD_FAILED : APPUPD_IDLE;
+        upd.open = manual;
         updcopystr(upd.msg, sizeof(upd.msg), concat(a, "cannot run curl: ", os_lasterr(g->os, a)));
+        return;
     }
+    upd.procid = sp.id;
 #endif
 }
 
@@ -18997,24 +19217,26 @@ static void updoffer(Gui *g, Arena *a)
     (void)g; (void)a;
     return;
 #else
-    Str raw = {};
-    {
-        Read r = os_read(g->os, a, updpath(g, a, "releases.json"), 1<<20);
-        if (r.err != READ_OK) {
-            return;
-        }
-        raw = r.data;
+    Read r = os_read(g->os, a, updpath(g, a, "releases.json"), 1<<20);
+    if (r.err != READ_OK || !r.data.len) {
+        upd.st   = upd.manual ? APPUPD_FAILED : APPUPD_IDLE;
+        upd.open = upd.manual;
+        updcopystr(upd.msg, sizeof(upd.msg), "no release data received");
+        return;
     }
-    Json *j = jsonparse(a, raw).root;
+    Json *j     = jsonparse(a, r.data).root;
     Json *first = j && j->type==JSON_ARRAY ? j->child : j;
     if (!first || first->type!=JSON_OBJECT) {
-        upd.st = 6;
+        upd.st   = upd.manual ? APPUPD_FAILED : APPUPD_IDLE;
+        upd.open = upd.manual;
         updcopystr(upd.msg, sizeof(upd.msg), "no release in the answer");
         return;
     }
     Str tag = jsonstr(jsonget(first, "tag_name"));
+    updcopystr(upd.tag, sizeof(upd.tag), tag);
     if (updbuild(tag) <= updbuild(Str(PROSPERO_DESCRIBE))) {
-        upd.st = 0;
+        upd.st   = upd.manual ? APPUPD_UPTODATE : APPUPD_IDLE;
+        upd.open = upd.manual;
         return;
     }
     Str url = {};
@@ -19025,13 +19247,14 @@ static void updoffer(Gui *g, Arena *a)
         }
     }
     if (!url.len) {
-        upd.st = 6;
+        upd.st   = upd.manual ? APPUPD_FAILED : APPUPD_IDLE;
+        upd.open = upd.manual;
         updcopystr(upd.msg, sizeof(upd.msg), "that release has no " UPD_ASSET);
         return;
     }
-    updcopystr(upd.tag, sizeof(upd.tag), tag);
     updcopystr(upd.url, sizeof(upd.url), url);
-    upd.st = 2;
+    upd.st   = APPUPD_OFFERED;
+    upd.open = 1;
 #endif
 }
 
@@ -19041,29 +19264,37 @@ static void upddownload(Gui *g, Arena *a)
     (void)g; (void)a;
     return;
 #else
+    updclearproc(g);
     Str out = updpath(g, a, UPD_NEW);
+    Str hdr = updpath(g, a, "download.hdr");
     os_remove(g->os, *a, out);
+    os_remove(g->os, *a, hdr);
     Spawn sp = {};
-    sp.argv    = updargv(a, Str{(u8*)upd.url, (iz)strnlen(upd.url, sizeof(upd.url))}, out, updtoken(g, a));
-    sp.cwd     = userhome(g->os, a);
-    sp.env     = guienv(g, a);
-    sp.outpath = concat(a, out, ".log");
+    sp.argv     = updargv(a, Str{(u8*)upd.url, (iz)strnlen(upd.url, sizeof(upd.url))}, out, hdr, updtoken(g, a));
+    sp.cwd      = userhome(g->os, a);
+    sp.env      = guienv(g, a);
+    sp.outpath  = concat(a, out, ".log");
     sp.maxbytes = 1<<16;
-    sp.mbox    = g->edbox;
-    sp.id      = ++g->edid;
-    if (!os_spawn(g->os, &sp, *a)) {
-        upd.st = 6;
-        updcopystr(upd.msg, sizeof(upd.msg), "cannot run curl");
+    sp.mbox     = g->edbox;
+    sp.id       = -(++upd.seq);
+    upd.proc = os_spawn(g->os, &sp, *a);
+    if (!upd.proc) {
+        upd.st   = APPUPD_FAILED;
+        upd.open = 1;
+        updcopystr(upd.msg, sizeof(upd.msg), concat(a, "cannot run curl: ", os_lasterr(g->os, a)));
         return;
     }
-    upd.st = 3;
-    upd.at = os_ticks(g->os);
+    upd.procid = sp.id;
+    upd.got    = 0;
+    upd.total  = 0;
+    upd.st     = APPUPD_DOWNLOADING;
+    schedat(&g->sched, g->sched.now + 100000, DUE_APP);
 #endif
 }
 
-// Rename the running exe aside, put the new one in its place, start it,
-// and quit. Windows allows the rename of a running image; POSIX the
-// unlink. The old one is left as NAME.old.
+// Rename the running exe aside, put the new one in its place, launch it
+// detached (os_launch), and quit. Windows allows the rename of a running
+// image; POSIX the unlink. The old one is left as NAME.old.
 static void updinstall(Gui *g, Arena *a)
 {
 #ifndef UPD_ASSET
@@ -19081,19 +19312,22 @@ static void updinstall(Gui *g, Arena *a)
                   r.data.data[2]=='L' && r.data.data[3]=='F';
 #endif
     if (r.err != READ_OK || !okmagic) {
-        upd.st = 6;
-        updcopystr(upd.msg, sizeof(upd.msg), "the download is not an executable");
+        upd.st   = APPUPD_FAILED;
+        upd.open = 1;
+        updcopystr(upd.msg, sizeof(upd.msg), "the download is not a valid executable");
         return;
     }
     os_remove(g->os, *a, old);
     if (!os_rename(g->os, *a, exe, old)) {
-        upd.st = 6;
+        upd.st   = APPUPD_FAILED;
+        upd.open = 1;
         updcopystr(upd.msg, sizeof(upd.msg), "cannot rename this exe aside");
         return;
     }
     if (!os_copyfile(g->os, *a, neu, exe)) {
         os_rename(g->os, *a, old, exe);
-        upd.st = 6;
+        upd.st   = APPUPD_FAILED;
+        upd.open = 1;
         updcopystr(upd.msg, sizeof(upd.msg), "cannot write the new exe");
         return;
     }
@@ -19101,12 +19335,17 @@ static void updinstall(Gui *g, Arena *a)
     chmod(cstr(a, exe), 0755);
 #endif
     os_remove(g->os, *a, neu);
-    Spawn sp = {};
-    sp.argv = push(a, sp.argv, exe);
-    sp.cwd  = userhome(g->os, a);
-    sp.env  = guienv(g, a);
-    os_spawn(g->os, &sp, *a);
-    upd.st = 5;
+    Slice<Str> av = {};
+    av = push(a, av, exe);
+    if (!os_launch(g->os, *a, av, userhome(g->os, a), guienv(g, a))) {
+        os_remove(g->os, *a, exe);
+        os_rename(g->os, *a, old, exe);
+        upd.st   = APPUPD_FAILED;
+        upd.open = 1;
+        updcopystr(upd.msg, sizeof(upd.msg), "cannot launch the new exe");
+        return;
+    }
+    upd.st  = APPUPD_DONE;
     g->quit = 1;
 #endif
 }
@@ -19119,24 +19358,46 @@ static void updtick(Gui *g, Arena *a)
 #else
     if (!upd.started) {
         upd.started = 1;
-        updstart(g, a);
+        updstart(g, a, 0);
     }
-    i64 now = os_ticks(g->os);
-    if (upd.st == 1 && now-upd.at > 800) {
-        Stat st = os_stat(g->os, *a, updpath(g, a, "releases.json"));
-        if (st.type==STAT_FILE && st.size>0) {
-            updoffer(g, a);
-        } else if (now-upd.at > 20000) {
-            upd.st = 6;
-            updcopystr(upd.msg, sizeof(upd.msg), "no answer from the release server");
+    if (upd.st == APPUPD_CHECKING) {
+        if (upd.procdone) {
+            i32 code = upd.proccode;
+            updclearproc(g);
+            if (code != 0) {
+                if (upd.manual) {
+                    Str log = concat(a, updpath(g, a, "releases.json"), ".log");
+                    updcopystr(upd.msg, sizeof(upd.msg),
+                               updlogmsg(g, a, log, "could not reach release server", code));
+                    upd.st   = APPUPD_FAILED;
+                    upd.open = 1;
+                } else {
+                    upd.st = APPUPD_IDLE;
+                }
+            } else {
+                updoffer(g, a);
+            }
         }
-    } else if (upd.st == 3) {
+    } else if (upd.st == APPUPD_DOWNLOADING) {
         Stat st = os_stat(g->os, *a, updpath(g, a, UPD_NEW));
-        if (st.type==STAT_FILE && st.size > 1<<20 && now-upd.at > 1500) {
-            updinstall(g, a);
-        } else if (now-upd.at > 120000) {
-            upd.st = 6;
-            updcopystr(upd.msg, sizeof(upd.msg), "the download did not arrive");
+        upd.got = st.type==STAT_FILE ? st.size : 0;
+        if (!upd.total) {
+            upd.total = updcontentlen(g, a, updpath(g, a, "download.hdr"));
+        }
+        if (upd.procdone) {
+            i32 code = upd.proccode;
+            updclearproc(g);
+            if (code != 0) {
+                Str log = concat(a, updpath(g, a, UPD_NEW), ".log");
+                updcopystr(upd.msg, sizeof(upd.msg),
+                           updlogmsg(g, a, log, "download failed", code));
+                upd.st   = APPUPD_FAILED;
+                upd.open = 1;
+            } else {
+                updinstall(g, a);
+            }
+        } else {
+            schedat(&g->sched, g->sched.now + 100000, DUE_APP);
         }
     }
 #endif
@@ -19144,38 +19405,72 @@ static void updtick(Gui *g, Arena *a)
 
 static void updmodal(Gui *g, Arena *a)
 {
-    if (upd.st == 2) {
-        ImGui::OpenPopup("Update available");
-        upd.st = 9;  // the popup is open
+    if (upd.open) {
+        ImGui::OpenPopup("Update");
+        upd.open = 0;
     }
-    if (upd.st != 9 && upd.st != 3 && upd.st != 6) {
+    if (!ImGui::BeginPopupModal("Update", 0, ImGuiWindowFlags_AlwaysAutoResize)) {
         return;
     }
-    if (!ImGui::BeginPopupModal("Update available", 0, ImGuiWindowFlags_AlwaysAutoResize)) {
-        return;
-    }
-    if (upd.st == 9) {
+    if (upd.st == APPUPD_CHECKING) {
+        ImGui::TextUnformatted("Checking for updates...");
+        ImGui::Spacing();
+        if (ImGui::Button("Cancel", v2(100*g->scale, 0)) || ImGui::Shortcut(ImGuiKey_Escape)) {
+            updclearproc(g);
+            upd.st = APPUPD_IDLE;
+            ImGui::CloseCurrentPopup();
+        }
+    } else if (upd.st == APPUPD_UPTODATE) {
+        ImGui::TextUnformatted("Prospero is up to date.");
+        ImGui::TextDisabled("Installed: %s", PROSPERO_DESCRIBE);
+        if (upd.tag[0]) {
+            ImGui::TextDisabled("Latest: %s", upd.tag);
+        }
+        ImGui::Spacing();
+        if (ImGui::Button("Close", v2(100*g->scale, 0)) || ImGui::Shortcut(ImGuiKey_Escape)) {
+            upd.st = APPUPD_IDLE;
+            ImGui::CloseCurrentPopup();
+        }
+    } else if (upd.st == APPUPD_OFFERED) {
         ImGui::Text("Prospero %s is available.", upd.tag);
         ImGui::TextDisabled("This is %s", PROSPERO_DESCRIBE);
         ImGui::Spacing();
         if (ImGui::Button("Download and restart", v2(180*g->scale, 0))) {
             upddownload(g, a);
-            ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
         if (ImGui::Button("Not now", v2(100*g->scale, 0)) || ImGui::Shortcut(ImGuiKey_Escape)) {
-            upd.st = 0;
+            upd.st = APPUPD_IDLE;
             ImGui::CloseCurrentPopup();
         }
-    } else if (upd.st == 3) {
-        ImGui::TextUnformatted("Downloading...");
-        ImGui::TextDisabled("Prospero restarts when it is done.");
-    } else {
+    } else if (upd.st == APPUPD_DOWNLOADING) {
+        ImGui::Text("Downloading %s...", upd.tag);
+        f32 frac = upd.total > 0 ? (f32)((f64)upd.got / (f64)upd.total) : -1.0f * (f32)ImGui::GetTime();
+        char label[64];
+        if (upd.total > 0) {
+            snprintf(label, sizeof(label), "%.1f / %.1f MB",
+                     (f64)upd.got / 1048576.0, (f64)upd.total / 1048576.0);
+        } else {
+            snprintf(label, sizeof(label), "%.1f MB", (f64)upd.got / 1048576.0);
+        }
+        ImGui::ProgressBar(frac, v2(280*g->scale, 0), label);
+        ImGui::TextDisabled("Prospero will restart when finished.");
+        ImGui::Spacing();
+        if (ImGui::Button("Cancel", v2(100*g->scale, 0)) || ImGui::Shortcut(ImGuiKey_Escape)) {
+            updclearproc(g);
+            upd.st = APPUPD_IDLE;
+            ImGui::CloseCurrentPopup();
+        }
+    } else if (upd.st == APPUPD_FAILED) {
+        ImGui::TextUnformatted("Update failed.");
         ImGui::TextWrapped("%s", upd.msg);
+        ImGui::Spacing();
         if (ImGui::Button("Close", v2(100*g->scale, 0)) || ImGui::Shortcut(ImGuiKey_Escape)) {
-            upd.st = 0;
+            upd.st = APPUPD_IDLE;
             ImGui::CloseCurrentPopup();
         }
+    } else {
+        ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
 }
@@ -19444,8 +19739,7 @@ static void drawmenubar(Gui *g)
             setpane(g, PANE_HELP, 1);
         }
         if (ImGui::MenuItem("Check for updates")) {
-            upd.st = 0;
-            updstart(g, &a);
+            updstart(g, &a, 1);
         }
         if (ImGui::MenuItem("About Prospero")) {
             g->openabout = 1;

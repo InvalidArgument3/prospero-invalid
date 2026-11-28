@@ -8542,6 +8542,8 @@ static void editcancel(Gui *g, Arena scratch)
     }
 }
 
+static b32 updexit(Gui *g, i64 id, i32 code);
+
 // The editor's records: only its exit matters.
 static b32 drainedit(Gui *g)
 {
@@ -8556,6 +8558,10 @@ static b32 drainedit(Gui *g)
             i32 sig  = get32(cuthead(r.data, 4));
             editend(g, g->frame, sig ? 128+sig : code<0 ? 255 : code);
             any = 1;
+        } else if (r.type == PROC_EXIT) {
+            i32 code = get32(r.data);
+            i32 sig  = get32(cuthead(r.data, 4));
+            any |= updexit(g, r.id, sig ? 128+sig : code<0 ? 255 : code);
         }
     }
     return any;
