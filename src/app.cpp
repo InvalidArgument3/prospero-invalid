@@ -3549,13 +3549,14 @@ static void epsignin(Gui *g, Str name, Str kind)
                      claude ? claudeloopback(g->os, &a, g->tasks, TASK_MCPBACK, back)
                             : chatgptloopback(g->os, &a, g->tasks, TASK_MCPBACK, back);
     if (!device && !redirect.len) {
-        mcpsay(g, name, claude
-            ? "Cannot listen on this computer's loopback at port 54545, where "
-              "Claude's sign-in comes back: is another sign-in, the Claude "
-              "Code CLI's perhaps, waiting there?"
-            : "Cannot listen on this computer's loopback at port 1455 or "
-              "1457, where ChatGPT's sign-in comes back: is another "
-              "sign-in, the Codex CLI's perhaps, waiting there?", 1);
+        Str why = claude
+            ? Str("Cannot listen on this computer's loopback at port 54545, where "
+                  "Claude's sign-in comes back: is another sign-in, the Claude "
+                  "Code CLI's perhaps, waiting there?")
+            : Str("Cannot listen on this computer's loopback at port 1455 or "
+                  "1457, where ChatGPT's sign-in comes back: is another "
+                  "sign-in, the Codex CLI's perhaps, waiting there?");
+        mcpsay(g, name, why, 1);
         return;
     }
     Buf   b(&a, 256);
