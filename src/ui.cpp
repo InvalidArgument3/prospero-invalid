@@ -18990,7 +18990,7 @@ static void upddownload(Gui *g, Arena *a)
 {
     Str out = updpath(g, a, "prospero.new.exe");
     Spawn sp = {};
-    sp.argv    = updargv(a, Str{(u8*)upd.url, strnlen(upd.url, sizeof(upd.url))}, out, updtoken(g, a));
+    sp.argv    = updargv(a, Str{(u8*)upd.url, (iz)strnlen(upd.url, sizeof(upd.url))}, out, updtoken(g, a));
     sp.cwd     = userhome(g->os, a);
     sp.env     = guienv(g, a);
     sp.outpath = concat(a, out, ".log");
