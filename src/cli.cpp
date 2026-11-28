@@ -806,6 +806,29 @@ static Json *mcpcliwait(Cli *c, Arena *a, Str line, i64 id, Str *target, i32 ms 
     }
 }
 
+// One line from the terminal, after its prompt, for a sign-in whose code
+// is pasted rather than caught at a loopback listener. Empty at end of
+// input.
+static Str cliline(Os *os, Arena *a, Str prompt)
+{
+    os_print(os, 1, prompt);
+    Buf b(a, 256);
+    for (;;) {
+        u8 ch = 0;
+        if (os_stdin(os, &ch, 1) <= 0) {
+            break;
+        }
+        if (ch == '\n' || ch == '\r') {
+            if (b.len) {
+                break;
+            }
+            continue;
+        }
+        putbyte(&b, ch);
+    }
+    return trim(finish(&b));
+}
+
 static Str mcpcmdline(Arena *a, i32 cmd, i64 id, Str name, Json *more = 0)
 {
     Buf   b(a, 512);
@@ -1163,10 +1186,9 @@ static i32 mcpmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
         Url   at   = loopbackuri(uri);
         i32   port = at.ok ? at.port : 0;
         Str   kind = ep ? trim(cfgget(cfg, "endpoint", name, "kind", 0)) : Str{};
-        Str   back = !ep ? Str{} :
-                     kind=="claude" ? claudeloopback(os, &a, c.out, MCPCLI_LOOP, 0)
-                                    : chatgptloopback(os, &a, c.out, MCPCLI_LOOP, 0);
-        if (ep && !back.len) {
+        Str   back = !ep || kind=="claude" ? Str{}
+                     : chatgptloopback(os, &a, c.out, MCPCLI_LOOP, 0);
+        if (ep && kind!="claude" && !back.len) {
             Str why = kind=="claude"
                 ? Str("prospero: cannot listen on the loopback at port 54545, where "
                       "Claude's sign-in comes back: is another sign-in waiting there?\n")
@@ -1219,13 +1241,22 @@ static i32 mcpmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
             print(&out, ep ? (kind=="claude" ? Str("Claude") : Str("ChatGPT")) : Str(""));
             print(&out, ep ? Str(" for endpoint ") : Str(""));
             print(&out, name);
-            print(&out, ", visit this in a browser on this machine:\n\n  ");
+            print(&out, ", visit this in a browser");
+            print(&out, ep && kind=="claude" ? Str(" anywhere") : Str(" on this machine"));
+            print(&out, ":\n\n  ");
             print(&out, url);
             print(&out, "\n\n");
             os_print(os, 1, finish(&out));
             out.len = 0;
             Str target = {};
-            mcpcliwait(&c, &a, {}, 0, &target);
+            if (ep && kind=="claude") {
+                Str typed = cliline(os, &a, "Paste the code the page shows: ");
+                if (typed.len) {
+                    target = concat(&a, Str("/callback?code="), typed);
+                }
+            } else {
+                mcpcliwait(&c, &a, {}, 0, &target);
+            }
             Str q = cut(target, '?').tail;
             Buf cb(&a, 256 + q.len);
             JsonOut cw = {&cb};
@@ -1242,7 +1273,9 @@ static i32 mcpmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
             }
             putend(&cw);
             if (!target.len) {
-                os_print(os, 2, "prospero: nobody signed in within 10 minutes\n");
+                os_print(os, 2, ep && kind=="claude"
+                    ? Str("prospero: no code was entered\n")
+                    : Str("prospero: nobody signed in within 10 minutes\n"));
                 code = 1;
             } else {
                 more = jsonparse(&a, finish(&cb)).root;

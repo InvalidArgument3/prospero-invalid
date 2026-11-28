@@ -16466,6 +16466,33 @@ static void drawsignin(Gui *g, Arena a, Str name, Str kind)
             mcpcmd(g, CMD_EPLOGOUT, name);
         }
     }
+    if (g->mcpep && g->mcpname==name && kind=="claude" && !g->mcpcmd) {
+        // Claude's page shows the code, for this to finish the sign-in
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, g->pal->dim);
+        ImGui::TextWrapped("Paste the code the page showed after you authorized:");
+        ImGui::PopStyleColor();
+        ImGui::SetNextItemWidth(-110*sc);
+        b32 enter = ImGui::InputTextWithHint("##epcode", "code#state", g->epcode,
+                                             (size_t)countof(g->epcode),
+                                             ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        b32 go = ImGui::Button("Finish sign-in");
+        itemnamed(g, concat(&a, "endpoint code ", name));
+        if ((enter || go) && g->epcode[0]) {
+            Buf   cb(&a, 256);
+            EvOut w = cmdopen(g, &cb, CMD_MCPCODE, 0, g->main);
+            putkey(&w.json, "name");
+            putstr(&w.json, name);
+            putintkey(&w.json, "endpoint", 1);
+            putkey(&w.json, "code");
+            putstr(&w.json, g->epcode);
+            g->mcpcmd  = g->nextid;
+            g->epcode[0] = 0;
+            mcpsay(g, name, "Signing in...", 0);
+            cmdsend(g, &w, a);
+        }
+    }
     if (g->mcpname==name && g->mcpcode.len) {
         // GitHub's code, large, to enter at its page
         ImGui::Spacing();
@@ -16687,6 +16714,8 @@ static void drawcfgadd(Gui *g, Arena scratch)
             "chatgpt: ChatGPT, signed in to your account",
             "copilot: GitHub Copilot, signed in to your account",
             "claude: Claude Pro or Max, signed in to your account",
+            "deepseek: DeepSeek's API, with a key",
+            "openrouter: OpenRouter, many models behind one key",
             "builtin: the built-in model, Gemma 4 E2B, on this computer",
         };
         static_assert(countof(kinds) == countof(epkinds), "a label for each kind");

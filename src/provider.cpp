@@ -107,12 +107,14 @@ enum : i32 {
     EP_CHATGPT,    // Responses at ChatGPT's Codex backend, signed in
     EP_COPILOT,    // GitHub Copilot, signed in: each model's own format
     EP_CLAUDE,     // Messages at Anthropic, signed in to Claude Pro/Max
+    EP_DEEPSEEK,   // DeepSeek's API, an OpenAI format of its own
+    EP_OPENROUTER, // OpenRouter's, many models behind one key
     EP_BUILTIN,    // the built-in model, which the desktop window runs
 };
 
 static Str const epkinds[] = {
     "openai", "anthropic", "responses", "chatgpt", "copilot", "claude",
-    "builtin",
+    "deepseek", "openrouter", "builtin",
 };
 
 // A kind by its name, openai if unknown.
@@ -191,6 +193,8 @@ static Str epkindurl(i32 kind)
     switch (kind) {
     case EP_ANTHROPIC:
     case EP_CLAUDE:    return "https://api.anthropic.com";
+    case EP_DEEPSEEK:  return "https://api.deepseek.com";
+    case EP_OPENROUTER: return "https://openrouter.ai/api/v1";
     case EP_RESPONSES: return "https://api.openai.com/v1";
     case EP_CHATGPT:   return "https://chatgpt.com/backend-api/codex/responses";
     case EP_COPILOT:   return "https://api.githubcopilot.com";

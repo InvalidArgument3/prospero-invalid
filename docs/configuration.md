@@ -199,14 +199,22 @@ as, or of the request's `Copilot-Integration-Id`. `integration_id` in
 the endpoint's section sends that header, naming the product, likewise
 at your own risk. Prospero sends none of its own.
 
+`kind = deepseek` and `kind = openrouter` are their own services'
+APIs, with the URL filled in and a key required: DeepSeek at
+<https://api.deepseek.com>, whose `DEEPSEEK_API_KEY` goes in `key =
+env:DEEPSEEK_API_KEY`, and OpenRouter at <https://openrouter.ai/api/v1>,
+which reaches many models behind its one key. Both speak the OpenAI
+format, so any of their models the price table knows is priced as it
+is elsewhere.
+
 `kind = claude` is Claude Pro or Max, billed to that plan rather than
 by the token, at Anthropic's Messages API. It takes no key either: Sign
-in, or `prospero endpoint auth NAME`, opens Claude's page in a browser
-on the machine that runs the engine, which comes back to this computer
-at `localhost:54545`, as the Claude Code CLI's own sign-in does. The
-tokens are kept as ChatGPT's are, refreshed as they expire, and
-forgotten by Sign out or `prospero endpoint logout NAME`. Its URL is
-filled in:
+in, or `prospero endpoint auth NAME`, opens Claude's page in a browser,
+anywhere, which then shows a code to paste back here. The page is
+Claude Code's own, so the engine need not listen on a loopback at all:
+it works over ssh the same way. The tokens are kept as ChatGPT's are,
+refreshed as they expire, and forgotten by Sign out or `prospero
+endpoint logout NAME`. Its URL is filled in:
 
     [endpoint claude]
     kind = claude

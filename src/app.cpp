@@ -2119,6 +2119,7 @@ struct Gui {
     b32                mcpep;      // or rather the endpoint (ChatGPT's)
     Str                mcpcode;    // a device flow's (Copilot's): the code
     Str                mcpcodeurl; // to enter at this page, while it waits
+    char               epcode[512]; // a pasted sign-in code (Claude's)
     Str                eplistfor;  // the endpoint whose page asked for a listing
     i64                mcpcmd;     // its mcp.auth or mcp.code under way
     u64                mcpback;    // its loopback's records' id
@@ -3542,23 +3543,18 @@ static void epsignin(Gui *g, Str name, Str kind)
         return;
     }
     b32   device   = kind == "copilot";
-    b32   claude   = kind == "claude";
+    b32   paste    = kind == "claude";
     Arena a        = newarena(g->cmdr);
     u64   back     = ++g->mcpback;
-    Str   redirect = device ? Str{} :
-                     claude ? claudeloopback(g->os, &a, g->tasks, TASK_MCPBACK, back)
-                            : chatgptloopback(g->os, &a, g->tasks, TASK_MCPBACK, back);
-    if (!device && !redirect.len) {
-        Str why = claude
-            ? Str("Cannot listen on this computer's loopback at port 54545, where "
-                  "Claude's sign-in comes back: is another sign-in, the Claude "
-                  "Code CLI's perhaps, waiting there?")
-            : Str("Cannot listen on this computer's loopback at port 1455 or "
-                  "1457, where ChatGPT's sign-in comes back: is another "
-                  "sign-in, the Codex CLI's perhaps, waiting there?");
-        mcpsay(g, name, why, 1);
+    Str   redirect = device || paste ? Str{}
+                     : chatgptloopback(g->os, &a, g->tasks, TASK_MCPBACK, back);
+    if (!device && !paste && !redirect.len) {
+        mcpsay(g, name, "Cannot listen on this computer's loopback at port 1455 or "
+                        "1457, where ChatGPT's sign-in comes back: is another "
+                        "sign-in, the Codex CLI's perhaps, waiting there?", 1);
         return;
     }
+    g->epcode[0] = 0;
     Buf   b(&a, 256);
     EvOut w = cmdopen(g, &b, CMD_EPAUTH, 0, g->main);
     putkey(&w.json, "name");
@@ -3655,7 +3651,10 @@ static void onmcpauth(Gui *g, Arena scratch, Json *j, b32 ok, Str err)
         return;
     }
     g->mcpcmd = 0;
-    mcpsay(g, g->mcpname, "Sign in in the browser, which then comes back here", 0);
+    b32 paste = g->mcpep && cfgepkind(g, g->mcpname) == "claude";
+    mcpsay(g, g->mcpname, paste
+        ? Str("Sign in in the browser, then paste the code it shows below")
+        : Str("Sign in in the browser, which then comes back here"), 0);
     if (g->drive && !g->realreveal) {
         mcpbrowse(g, scratch, url);
     } else if (!os_guiopenurl(g->os, scratch, url)) {

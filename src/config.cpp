@@ -292,13 +292,16 @@ static CfgKey cfgschema[] = {
      "default none, the usual session"},
 
     {"endpoint", "kind", CFG_ENUM, "openai", {},
-     "openai anthropic responses chatgpt copilot claude builtin",
+     "openai anthropic responses chatgpt copilot claude deepseek openrouter "
+     "builtin",
      "endpoint", "The API it speaks: openai (Chat Completions), anthropic "
      "(Messages), responses (OpenAI's Responses), chatgpt (Responses at "
      "ChatGPT, signed in with a ChatGPT account instead of a key), "
      "copilot (GitHub Copilot, signed in with a GitHub account, each model "
      "in the format it takes), claude (Messages at Anthropic, signed in to "
-     "a Claude Pro or Max plan instead of a key), or builtin (the built-in "
+     "a Claude Pro or Max plan instead of a key), deepseek (DeepSeek's own "
+     "API, an OpenAI format with its URL filled in), openrouter (OpenRouter's, "
+     "many models behind one key), or builtin (the built-in "
      "model, Gemma 4 E2B, which Prospero's window runs on this computer, "
      "with no url)"},
     {"endpoint", "url", CFG_URL, "", {}, {}, "endpoint",

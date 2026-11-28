@@ -1178,24 +1178,6 @@ static Str chatgptloopback(Os *os, Arena *a, Mailbox *mbox, u32 type, u64 id)
     return {};
 }
 
-// Listen for the browser's return from Claude's sign-in, which takes
-// Claude Code's own redirect: localhost at port 54545. With the test
-// hook (PROSPERO_TEST_CLAUDE_AUTH) any port does, at 127.0.0.1. The
-// redirect, or null if the port is taken.
-static Str claudeloopback(Os *os, Arena *a, Mailbox *mbox, u32 type, u64 id)
-{
-    b32 test = os_getenv(os, a, "PROSPERO_TEST_CLAUDE_AUTH").len > 0;
-    i32 port = test ? 0 : 54545;
-    if (!os_loopback(os, mbox, type, id, 10*60*1000, "/callback", &port)) {
-        return {};
-    }
-    Buf b(a, 64);
-    print(&b, test ? Str("http://127.0.0.1:") : Str("http://localhost:"));
-    print(&b, (i64)port);
-    print(&b, "/callback");
-    return finish(&b);
-}
-
 // The loopback listener's (os_loopback): the target of a request for
 // its path, from its head, else null; and what it answers.
 static Str loopbacktarget(Str head, Str path)

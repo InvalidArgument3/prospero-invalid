@@ -15117,7 +15117,13 @@ static b32 mcpauthhttp(Engine *e, Arena scratch, McpAuth *x, Str method, Str url
     }
     Buf h(&scratch, 256 + more.len);
     print(&h, "Accept: application/json\r\n");
-    print(&h, "User-Agent: prospero/" PROSPERO_VERSION "\r\n");
+    if (x->epkind == EP_CLAUDE) {
+        // Anthropic 429s its token endpoint for a claude-code user agent;
+        // Claude Code's own token requests wear axios's
+        print(&h, "User-Agent: axios/1.7.9\r\n");
+    } else {
+        print(&h, "User-Agent: prospero/" PROSPERO_VERSION "\r\n");
+    }
     print(&h, more);
     if (type.len) {
         print(&h, "Content-Type: ");
@@ -15779,16 +15785,12 @@ static Str epsigninmsg(Arena *a, Str name)
 // these, and claudesystem, together.
 static Str const claudeclient  = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 static Str const claudeauthz   = "https://claude.ai/oauth/authorize";
-static Str const claudetoken   = "https://api.anthropic.com/v1/oauth/token";
+static Str const claudetoken   = "https://platform.claude.com/v1/oauth/token";
 static Str const clauderefresh = "https://platform.claude.com/v1/oauth/token";
-static Str const claudescope   = "org:create_api_key user:profile "
-                                 "user:inference user:sessions:claude_code "
-                                 "user:mcp_servers user:file_upload";
-// What a refresh asks for: a login's scopes, but org:create_api_key,
-// which only the login itself may carry, and with plugins
-static Str const clauderefscope = "user:profile user:inference "
-                                  "user:sessions:claude_code user:mcp_servers "
-                                  "user:file_upload user:plugins";
+static Str const clauderedirect = "https://console.anthropic.com/oauth/code/callback";
+static Str const claudescope   = "org:create_api_key user:profile user:inference";
+// What a refresh asks for: nothing, so that the grant keeps its own
+// scopes (RFC 6749 6); org:create_api_key is login-only
 static Str const claudeversion = "2.1.326";
 
 // The OAuth client an endpoint signs in as: [endpoint] client_id, else
@@ -15878,7 +15880,6 @@ static i32 epauth(Engine *e, Arena *a, Endpoint *ep, u64 stale, Str *why)
         putstrkey(&w, "grant_type", "refresh_token");
         putstrkey(&w, "refresh_token", t.refresh);
         putstrkey(&w, "client_id", x->client);
-        putstrkey(&w, "scope", clauderefscope);
         putend(&w);
         form  = finish(&b);
         ctype = "application/json";
@@ -16204,9 +16205,11 @@ static void epdevicerecord(Engine *e, Arena scratch, McpAuth *x, Json *j)
 // endpoint.auth {name, redirect}: for ChatGPT, replies, late, with the
 // URL the browser is to visit to sign in, its redirect to the given
 // one, which mcp.code {name, endpoint:1, ...} then completes. For
-// Copilot, no redirect: replies, late, with GitHub's page (url) and the
-// code to enter there (code), and mcp.code {name, endpoint:1} waits for
-// it to be.
+// Claude, no redirect: its page shows a code to paste (mcp.code), at
+// the one redirect Claude Code itself is registered with. For Copilot,
+// no redirect: replies, late, with GitHub's page (url) and the code to
+// enter there (code), and mcp.code {name, endpoint:1} waits for it to
+// be.
 static void cmdepauth(Engine *e, Arena scratch, i64 id, Json *j)
 {
     Str      name     = jsonstr(jsonget(j, "name"));
@@ -16217,9 +16220,13 @@ static void cmdepauth(Engine *e, Arena scratch, i64 id, Json *j)
     if (!epsignedin(e, &scratch, name, &ep, &why)) {
         reply(e, scratch, id, 0, why, {});
         return;
-    } else if (!(cp = ep.kind==EP_COPILOT) && !redirect.len) {
+    } else if (!(cp = ep.kind==EP_COPILOT) && !redirect.len &&
+               ep.kind != EP_CLAUDE) {
         reply(e, scratch, id, 0, "no redirect was given", {});
         return;
+    }
+    if (ep.kind == EP_CLAUDE) {
+        redirect = clauderedirect;
     }
     Str      key = epauthurl(e, &scratch, &ep);
     McpAuth *x   = mcpauthnew(e, scratch, name, key, 1);
