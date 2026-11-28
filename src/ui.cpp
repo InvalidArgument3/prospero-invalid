@@ -18837,6 +18837,274 @@ static void drawlayoutdialogs(Gui *g)
     }
 }
 
+// Updates: the fork's newest release, fetched with curl, and the exe
+// replaced in place. State only, no threads: curl writes files, and the
+// frame loop watches for them.
+struct Upd {
+    i32 st;          // 0 idle, 1 checking, 2 offered, 3 downloading,
+                     // 4 installing, 5 done, 6 failed
+    i64 at;
+    b32 started;
+    char tag[64];
+    char url[512];
+    char msg[256];
+};
+static Upd upd;
+
+static Slice<Str> updargv(Arena *a, Str url, Str out, Str token)
+{
+    Slice<Str> av = {};
+    av = push(a, av, Str("curl"));
+    av = push(a, av, Str("-fsSL"));
+    if (token.len) {
+        av = push(a, av, Str("-H"));
+        av = push(a, av, concat(a, "PRIVATE-TOKEN: ", token));
+    }
+    av = push(a, av, Str("-o"));
+    av = push(a, av, out);
+    av = push(a, av, url);
+    return av;
+}
+
+static Str updpath(Gui *g, Arena *a, Str file)
+{
+    Str dir = join(a, g->statedir, "update");
+    os_mkdirs(g->os, *a, dir);
+    return join(a, dir, file);
+}
+
+static Str updtoken(Gui *g, Arena *a)
+{
+    Str v = cfgrowval(g, "update", Str{}, "token");
+    if (startswith(v, "file:")) {
+        Read r = os_read(g->os, a, Str{v.data+5, v.len-5}, 1<<12);
+        return r.err==READ_OK ? trim(r.data) : Str{};
+    } else if (startswith(v, "env:")) {
+        return os_getenv(g->os, a, Str{v.data+4, v.len-4});
+    } else if (v.len) {
+        return trim(v);
+    }
+    Str p = join(a, userhome(g->os, a), ".config/gitlab/ramshackle.token");
+    Read r = os_read(g->os, a, p, 1<<12);
+    return r.err==READ_OK ? trim(r.data) : Str{};
+}
+
+static Str updapi(Gui *g, Arena *a)
+{
+    Str v = cfgrowval(g, "update", Str{}, "url");
+    return v.len ? v : Str("https://git.ramshacklegame.com/api/v4/projects/58/releases?per_page=1");
+}
+
+// The fork's build number in a tag: v0.23.0-invalid.5 is 5.
+static i64 updbuild(Str t)
+{
+    for (iz i = 0; i+9 < t.len; i++) {
+        if (t.data[i]=='-' && Str{(u8*)(t.data+i), 9}=="-invalid.") {
+            i64 n = 0;
+            b32 any = 0;
+            for (iz j = i+9; j < t.len; j++) {
+                if (t.data[j]<'0' || t.data[j]>'9') {
+                    break;
+                }
+                n = n*10 + (t.data[j]-'0');
+                any = 1;
+            }
+            return any ? n : -1;
+        }
+    }
+    return -1;
+}
+
+static void updcopystr(char *to, iz cap, Str s)
+{
+    iz n = s.len < cap-1 ? s.len : cap-1;
+    if (n) {
+        memcpy(to, s.data, (size_t)n);
+    }
+    to[n] = 0;
+}
+
+static void updstart(Gui *g, Arena *a)
+{
+    if (upd.st==1 || upd.st==3 || upd.st==4) {
+        return;
+    }
+    upd.st  = 1;
+    upd.at  = os_ticks(g->os);
+    upd.msg[0] = 0;
+    Str out = updpath(g, a, "releases.json");
+    Spawn sp = {};
+    sp.argv    = updargv(a, updapi(g, a), out, updtoken(g, a));
+    sp.cwd     = userhome(g->os, a);
+    sp.env     = guienv(g, a);
+    sp.outpath = concat(a, out, ".log");
+    sp.maxbytes = 1<<16;
+    sp.mbox    = g->edbox;
+    sp.id      = ++g->edid;
+    if (!os_spawn(g->os, &sp, *a)) {
+        upd.st = 6;
+        updcopystr(upd.msg, sizeof(upd.msg), concat(a, "cannot run curl: ", os_lasterr(g->os, a)));
+    }
+}
+
+static void updoffer(Gui *g, Arena *a)
+{
+    Str raw = {};
+    {
+        Read r = os_read(g->os, a, updpath(g, a, "releases.json"), 1<<20);
+        if (r.err != READ_OK) {
+            return;
+        }
+        raw = r.data;
+    }
+    Json *j = jsonparse(a, raw).root;
+    Json *first = j && j->type==JSON_ARRAY ? j->child : j;
+    if (!first || first->type!=JSON_OBJECT) {
+        upd.st = 6;
+        updcopystr(upd.msg, sizeof(upd.msg), "no release in the answer");
+        return;
+    }
+    Str tag = jsonstr(jsonget(first, "tag_name"));
+    if (updbuild(tag) <= updbuild(Str(PROSPERO_DESCRIBE))) {
+        upd.st = 0;
+        return;
+    }
+    Str url = {};
+    Json *links = jsonget(jsonget(first, "assets"), "links");
+    for (Json *l = links ? links->child : 0; l; l = l->next) {
+        if (jsonstr(jsonget(l, "name")) == "prospero.exe") {
+            url = jsonstr(jsonget(l, "url"));
+        }
+    }
+    if (!url.len) {
+        upd.st = 6;
+        updcopystr(upd.msg, sizeof(upd.msg), "that release has no prospero.exe");
+        return;
+    }
+    updcopystr(upd.tag, sizeof(upd.tag), tag);
+    updcopystr(upd.url, sizeof(upd.url), url);
+    upd.st = 2;
+}
+
+static void upddownload(Gui *g, Arena *a)
+{
+    Str out = updpath(g, a, "prospero.new.exe");
+    Spawn sp = {};
+    sp.argv    = updargv(a, Str{(u8*)upd.url, strnlen(upd.url, sizeof(upd.url))}, out, updtoken(g, a));
+    sp.cwd     = userhome(g->os, a);
+    sp.env     = guienv(g, a);
+    sp.outpath = concat(a, out, ".log");
+    sp.maxbytes = 1<<16;
+    sp.mbox    = g->edbox;
+    sp.id      = ++g->edid;
+    if (!os_spawn(g->os, &sp, *a)) {
+        upd.st = 6;
+        updcopystr(upd.msg, sizeof(upd.msg), "cannot run curl");
+        return;
+    }
+    upd.st = 3;
+    upd.at = os_ticks(g->os);
+}
+
+// Rename the running exe aside, put the new one in its place, start it,
+// and quit. Windows allows the rename of a running image; POSIX the
+// unlink. The old one is left as NAME.old.
+static void updinstall(Gui *g, Arena *a)
+{
+    Str exe = os_exepath(g->os, a);
+    Str neu = updpath(g, a, "prospero.new.exe");
+    Str old = concat(a, exe, ".old");
+    Read r  = os_read(g->os, a, neu, 1<<12);
+    if (r.err != READ_OK || r.data.len < 2 || r.data.data[0]!='M' || r.data.data[1]!='Z') {
+        upd.st = 6;
+        updcopystr(upd.msg, sizeof(upd.msg), "the download is not an executable");
+        return;
+    }
+    os_remove(g->os, *a, old);
+    if (!os_rename(g->os, *a, exe, old)) {
+        upd.st = 6;
+        updcopystr(upd.msg, sizeof(upd.msg), "cannot rename this exe aside");
+        return;
+    }
+    if (!os_copyfile(g->os, *a, neu, exe)) {
+        os_rename(g->os, *a, old, exe);
+        upd.st = 6;
+        updcopystr(upd.msg, sizeof(upd.msg), "cannot write the new exe");
+        return;
+    }
+    Spawn sp = {};
+    sp.argv = push(a, sp.argv, exe);
+    sp.cwd  = userhome(g->os, a);
+    sp.env  = guienv(g, a);
+    os_spawn(g->os, &sp, *a);
+    upd.st = 5;
+    g->quit = 1;
+}
+
+static void updtick(Gui *g, Arena *a)
+{
+    if (!upd.started) {
+        upd.started = 1;
+        updstart(g, a);
+    }
+    i64 now = os_ticks(g->os);
+    if (upd.st == 1 && now-upd.at > 800) {
+        Stat st = os_stat(g->os, *a, updpath(g, a, "releases.json"));
+        if (st.type==STAT_FILE && st.size>0) {
+            updoffer(g, a);
+        } else if (now-upd.at > 20000) {
+            upd.st = 6;
+            updcopystr(upd.msg, sizeof(upd.msg), "no answer from the release server");
+        }
+    } else if (upd.st == 3) {
+        Stat st = os_stat(g->os, *a, updpath(g, a, "prospero.new.exe"));
+        if (st.type==STAT_FILE && st.size > 1<<20 && now-upd.at > 1500) {
+            updinstall(g, a);
+        } else if (now-upd.at > 120000) {
+            upd.st = 6;
+            updcopystr(upd.msg, sizeof(upd.msg), "the download did not arrive");
+        }
+    }
+}
+
+static void updmodal(Gui *g, Arena *a)
+{
+    if (upd.st == 2) {
+        ImGui::OpenPopup("Update available");
+        upd.st = 9;  // the popup is open
+    }
+    if (upd.st != 9 && upd.st != 3 && upd.st != 6) {
+        return;
+    }
+    if (!ImGui::BeginPopupModal("Update available", 0, ImGuiWindowFlags_AlwaysAutoResize)) {
+        return;
+    }
+    if (upd.st == 9) {
+        ImGui::Text("Prospero %s is available.", upd.tag);
+        ImGui::TextDisabled("This is %s", PROSPERO_DESCRIBE);
+        ImGui::Spacing();
+        if (ImGui::Button("Download and restart", v2(180*g->scale, 0))) {
+            upddownload(g, a);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Not now", v2(100*g->scale, 0)) || ImGui::Shortcut(ImGuiKey_Escape)) {
+            upd.st = 0;
+            ImGui::CloseCurrentPopup();
+        }
+    } else if (upd.st == 3) {
+        ImGui::TextUnformatted("Downloading...");
+        ImGui::TextDisabled("Prospero restarts when it is done.");
+    } else {
+        ImGui::TextWrapped("%s", upd.msg);
+        if (ImGui::Button("Close", v2(100*g->scale, 0)) || ImGui::Shortcut(ImGuiKey_Escape)) {
+            upd.st = 0;
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    ImGui::EndPopup();
+}
+
 static void drawmenubar(Gui *g)
 {
     if (!ImGui::BeginMainMenuBar()) {
@@ -19100,6 +19368,10 @@ static void drawmenubar(Gui *g)
             navjump(g);
             setpane(g, PANE_HELP, 1);
         }
+        if (ImGui::MenuItem("Check for updates")) {
+            upd.st = 0;
+            updstart(g, &a);
+        }
         if (ImGui::MenuItem("About Prospero")) {
             g->openabout = 1;
         }
@@ -19178,6 +19450,7 @@ static void drawdialogs(Gui *g)
         }
         ImGui::EndPopup();
     }
+    { Arena ua = g->frame; updtick(g, &ua); updmodal(g, &ua); }
     drawnew(g);
     drawwt(g);
     drawmove(g);

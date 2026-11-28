@@ -131,6 +131,14 @@ windows:
     - said=$(wine64 "out/prospero-$V-windows-x86_64.exe" --version)
     - 'case "$said" in "prospero $V"|"prospero $V ("*) ;; *) echo "prospero.exe --version says: $said"; exit 1 ;; esac'
     - python3 -I tools/winzip.py "out/prospero-$V-windows-x86_64.exe" "out/prospero-$V-windows-x86_64.zip"
+    # The raw exe and a manifest, for the app's own updater
+    - |
+      exe="out/prospero-$V-windows-x86_64.exe"
+      pkg="$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/prospero/$CI_COMMIT_TAG"
+      curl -sS --fail --header "JOB-TOKEN: $CI_JOB_TOKEN" --upload-file "$exe" "$pkg/prospero.exe"
+      sha=$(sha256sum "$exe" | cut -d" " -f1)
+      printf '{"version":"%s","tag":"%s","sha256":"%s"}' "$V" "$CI_COMMIT_TAG" "$sha" > out/manifest.json
+      curl -sS --fail --header "JOB-TOKEN: $CI_JOB_TOKEN" --upload-file out/manifest.json "$pkg/manifest.json"
     - rm "out/prospero-$V-windows-x86_64.exe"
   artifacts:
     paths:
@@ -168,5 +176,14 @@ release:
         curl -sS --request POST --header "JOB-TOKEN: $CI_JOB_TOKEN" \
           --data-urlencode "name=$name" \
           --data-urlencode "url=$url" \
+          "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases/$CI_COMMIT_TAG/assets/links" >/dev/null || true
+      done
+    # The raw exe, for the updater, published as a package above
+    - |
+      pkg="$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/prospero/$CI_COMMIT_TAG"
+      for f in prospero.exe manifest.json; do
+        curl -sS --request POST --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+          --data-urlencode "name=$f" \
+          --data-urlencode "url=$pkg/$f" \
           "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases/$CI_COMMIT_TAG/assets/links" >/dev/null || true
       done
