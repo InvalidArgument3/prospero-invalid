@@ -110,7 +110,7 @@ windows:
     - unpack_source
     - >
       cmake -S "work/prospero-$V" -B build-win -G Ninja
-      -DCMAKE_TOOLCHAIN_FILE="work/prospero-$V/cmake/Toolchain-W64devkit-Wine.cmake"
+      -DCMAKE_TOOLCHAIN_FILE="$CI_PROJECT_DIR/work/prospero-$V/cmake/Toolchain-W64devkit-Wine.cmake"
       -DCMAKE_EXE_LINKER_FLAGS=-s
       -DFETCHCONTENT_FULLY_DISCONNECTED=ON
     - cmake --build build-win --target prospero
