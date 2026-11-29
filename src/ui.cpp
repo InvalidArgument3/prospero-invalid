@@ -17250,7 +17250,7 @@ struct UsageSnap {
     i64      at;
     b32      ok;
     i32      nbars;
-    UsageBar bars[16];
+    UsageBar bars[32];
 };
 
 static UsageSnap claudeusage;
