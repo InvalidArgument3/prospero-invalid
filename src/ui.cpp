@@ -16594,7 +16594,7 @@ struct UsageSnap {
     i64      at;
     b32      ok;
     i32      nbars;
-    UsageBar bars[2];
+    UsageBar bars[16];
 };
 
 static UsageSnap claudeusage;
@@ -16613,6 +16613,27 @@ static void readusage(Gui *g, Arena a, UsageSnap *u, Str file, b32 single)
     Json *d    = root ? jsonget(root, "data") : 0;
     if (!d || d->type != JSON_OBJECT) {
         return;
+    }
+    if (single) {
+        Json *ms = jsonget(d, "models");
+        if (ms && ms->type == JSON_ARRAY && ms->child) {
+            for (Json *w = ms->child; w && u->nbars < (i32)countof(u->bars); w = w->next) {
+                if (w->type != JSON_OBJECT) {
+                    continue;
+                }
+                UsageBar *b = &u->bars[u->nbars++];
+                b->pct      = (f32)jsonfloat(jsonget(w, "pct"), 0);
+                Str at      = usageclock(g, &a, jsonstr(jsonget(w, "reset")));
+                Str label   = jsonstr(jsonget(w, "model"));
+                if (!label.len) {
+                    label = "Usage";
+                }
+                snprintf(b->label, sizeof(b->label), "%.*s", (int)label.len, label.cdata);
+                snprintf(b->reset, sizeof(b->reset), "%.*s", (int)at.len, at.cdata);
+            }
+            u->ok = u->nbars > 0;
+            return;
+        }
     }
     for (i32 i = 0; i < (single ? 1 : 2); i++) {
         Json *w = single ? d : jsonget(d, i==0 ? Str("five_hour") : Str("seven_day"));
@@ -16634,22 +16655,74 @@ static void readusage(Gui *g, Arena a, UsageSnap *u, Str file, b32 single)
     u->ok = u->nbars > 0;
 }
 
-static void drawusagebars(Gui *g, char const *title, UsageSnap *u, f32 barw)
+static void drawoneusagebar(Gui *g, UsageBar *b, f32 barw)
+{
+    ImGui::TextUnformatted(b->label);
+    ImGui::SameLine();
+    ImGui::TextDisabled("%.0f%% used", b->pct);
+    ImGui::ProgressBar(b->pct <= 0 ? 0.0f : b->pct >= 100 ? 1.0f : b->pct/100.0f,
+                       ImVec2(barw, 3*g->scale), "");
+    if (b->reset[0]) {
+        ImGui::TextDisabled("Resets %s", b->reset);
+    }
+}
+
+static i32 usagematch(UsageSnap *u, Str model)
+{
+    Cut c = cut(model, '/');
+    if (c.ok) {
+        model = c.tail;
+    }
+    if (!model.len) {
+        return -1;
+    }
+    // Exact match first, then longest prefix match (e.g. gemini-4-neon <-> gemini-4-neon-medium)
+    for (i32 i = 0; i < u->nbars; i++) {
+        Str lbl = Str{(u8 *)u->bars[i].label, (iz)strnlen(u->bars[i].label, sizeof(u->bars[i].label))};
+        if (equalfold(lbl, model)) {
+            return i;
+        }
+    }
+    i32 best = -1;
+    iz  bestlen = 0;
+    for (i32 i = 0; i < u->nbars; i++) {
+        Str lbl = Str{(u8 *)u->bars[i].label, (iz)strnlen(u->bars[i].label, sizeof(u->bars[i].label))};
+        iz  n   = lbl.len < model.len ? lbl.len : model.len;
+        iz  k   = 0;
+        while (k < n && (lbl.data[k]|32) == (model.data[k]|32)) {
+            k++;
+        }
+        if (k >= 6 && k > bestlen && (k==lbl.len || k==model.len || lbl.data[k]=='-' || model.data[k]=='-')) {
+            best    = i;
+            bestlen = k;
+        }
+    }
+    return best;
+}
+
+static void drawusagebars(Gui *g, char const *title, UsageSnap *u, f32 barw, i32 pin = -1)
 {
     if (!u->ok) {
         return;
     }
     ImGui::TextDisabled("%s", title);
+    i32 shown = 0;
+    if (pin >= 0 && pin < u->nbars) {
+        drawoneusagebar(g, &u->bars[pin], barw);
+        shown++;
+    }
     for (i32 i = 0; i < u->nbars; i++) {
-        UsageBar *b = &u->bars[i];
-        ImGui::TextUnformatted(b->label);
-        ImGui::SameLine();
-        ImGui::TextDisabled("%.0f%% used", b->pct);
-        ImGui::ProgressBar(b->pct <= 0 ? 0.0f : b->pct >= 100 ? 1.0f : b->pct/100.0f,
-                           ImVec2(barw, 3*g->scale), "");
-        if (b->reset[0]) {
-            ImGui::TextDisabled("Resets %s", b->reset);
+        if (i == pin) {
+            continue;
         }
+        if (u->nbars > 2 && u->bars[i].pct <= 0 && shown > 0) {
+            continue;
+        }
+        drawoneusagebar(g, &u->bars[i], barw);
+        shown++;
+    }
+    if (!shown && u->nbars > 0) {
+        drawoneusagebar(g, &u->bars[0], barw);
     }
 }
 
@@ -16750,17 +16823,19 @@ static b32 drawusagechip(Gui *g, Arena a, GuiSession *s, View *v)
     if (!u->ok) {
         return 0;
     }
-    f32 hi = u->bars[0].pct;
-    if (u->nbars > 1 && u->bars[1].pct > hi) {
+    b32 isclaude = kind == "claude";
+    i32 pin      = isclaude ? -1 : usagematch(u, v->model.len ? v->model : s->model);
+    f32 hi       = pin >= 0 ? u->bars[pin].pct : u->bars[0].pct;
+    if (isclaude && u->nbars > 1 && u->bars[1].pct > hi) {
         hi = u->bars[1].pct;
     }
     u32 col = hi >= 90 ? g->pal->bad :
               hi >= 75 ? g->pal->amber : ImGui::GetColorU32(ImGuiCol_TextDisabled);
     char txt[32];
-    if (u->nbars > 1) {
+    if (isclaude && u->nbars > 1) {
         snprintf(txt, sizeof(txt), "%.0f%% / %.0f%%", u->bars[0].pct, u->bars[1].pct);
     } else {
-        snprintf(txt, sizeof(txt), "%.0f%%", u->bars[0].pct);
+        snprintf(txt, sizeof(txt), "%.0f%%", pin >= 0 ? u->bars[pin].pct : u->bars[0].pct);
     }
     ImGui::AlignTextToFramePadding();
     ImGui::PushStyleColor(ImGuiCol_Text, col);
@@ -16768,7 +16843,7 @@ static b32 drawusagechip(Gui *g, Arena a, GuiSession *s, View *v)
     ImGui::PopStyleColor();
     if (ImGui::IsItemHovered()) {
         ImGui::BeginTooltip();
-        drawusagebars(g, title, u, 220*g->scale);
+        drawusagebars(g, title, u, 220*g->scale, pin);
         ImGui::EndTooltip();
     }
     return 1;
