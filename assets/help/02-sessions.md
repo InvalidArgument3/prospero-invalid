@@ -497,9 +497,20 @@ Right-click a session in the sidebar, or open the Session menu, for:
   does a new session (a worktree session too) or a subagent, and a
   rewind undoes a `cd` with the rest. A fork or a side chat starts
   where its original's next command would, and a fork into another
-  folder in that folder. bash (builtin) has no interactive mode yet, so
-  the Terminal pane's tabs and Run blocks of such a session use the
-  shell auto finds, and Open in external terminal the terminal's own.
+  folder in that folder. On Linux and macOS the Terminal pane's tabs
+  and Run blocks of such a session run bash (builtin) too, with line
+  editing and history, apart from the agent's commands: nothing
+  carries between them. Ctrl+Z, `jobs`, `fg` and `bg` work as in bash
+  for programs and for pipelines of programs alone, but not for
+  `( ... )`, pipelines with a builtin in them, background pipelines,
+  `( ... ) &` or coprocs. The agent's commands there are held to the
+  [permissions](help:permissions) in what they name themselves, as
+  redirections and `cd`; Terminal tabs are yours, and are not. Closing a tab hangs up what it started, as a
+  terminal's bash does: what was started with `nohup` or `disown`ed
+  lives on, but background pipelines, `( ... ) &` and coprocs end
+  with the tab. On
+  Windows they use the shell auto finds, and Open in external terminal
+  uses the terminal's own everywhere.
 - **Export**: Markdown..., with or without reasoning and tool calls, to
   a file or the clipboard; or Raw log..., the session's log as it is.
 - **Archive**: move it under Archived, at the end of the sidebar.

@@ -2779,6 +2779,661 @@ def path_settings(t):
             f"PATH from {norm(pre)} to {norm(post)}: {line!r}")
 
 
+# Commands ([command NAME]): programs run as tools of their own
+#
+# On Windows a command runs only a .exe or .com, so there the programs
+# are w64devkit's busybox.exe, by its full path, running a script with
+# its sh, the applet and the script hidden words of the usage.
+
+def busybox(t):
+    """w64devkit's busybox.exe on a Windows host, by its full path."""
+    bb = getattr(t.host, "busybox", None)
+    if not bb:
+        if isinstance(t.host, LocalHost):
+            bb = shutil.which("busybox") or ""
+            bb = bb and os.path.join(os.path.dirname(bb), "busybox.exe").replace("\\", "/")
+        else:
+            bb = t.host.sh('cd "$HOME/w64devkit/bin" && pwd -W').strip() + "/busybox.exe"
+        if not bb:
+            raise RuntimeError("no busybox.exe on PATH")
+        t.host.busybox = bb
+    return bb
+
+
+def hostcopy(t, src, dst):
+    if isinstance(t.host, LocalHost):
+        shutil.copyfile(src, dst)
+    else:
+        t.host.sh(f"cp {shlex.quote(src)} {shlex.quote(dst)}")
+
+
+def hostremove(t, path):
+    if isinstance(t.host, LocalHost):
+        os.remove(path)
+    else:
+        t.host.sh(f"rm -f {shlex.quote(path)}")
+
+
+class Argv:
+    """A command's program as argvprog makes it: program, its [command]
+    program value; head, the name its usage lines may begin with; hidden,
+    the hidden words its usage lines take after the head ("{sh}
+    {SCRIPT} " on Windows, else none); pre, the argv before the call's
+    words; script, the script it runs."""
+
+    def __init__(self, program, head, hidden, pre, script):
+        self.program, self.head, self.hidden = program, head, hidden
+        self.pre, self.script = pre, script
+
+
+def argvprog(t, d, name, copy=False):
+    """A program in d that prints each of its words in brackets, a line
+    each, then the directory it runs in and its PATH: an Argv. On POSIX
+    the script itself, d/name. On Windows busybox.exe running it, by
+    sh: w64devkit's own, or with copy a copy in d named busybox-NAME.exe
+    (which busybox runs as itself, by its prefix), for a program found
+    on PATH by its name, or one in a directory of its own."""
+    t.host.mkdir(d)
+    p = t.host.join(d, name)
+    t.host.write(p, "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]\\n' \"$a\"; done\n"
+                    "echo \"cwd=$(pwd -P)\"\necho \"PATH=$PATH\"\n")
+    if not t.host.windows:
+        os.chmod(p, 0o755)
+        return Argv(p, name, "", [p], p)
+    bb = busybox(t)
+    head = "busybox"
+    if copy:
+        head = "busybox-" + name
+        bb2 = t.host.join(d, head + ".exe")
+        hostcopy(t, bb, bb2)
+        bb = bb2
+    return Argv(bb, head, f"{{sh}} {{{p}}} ", [bb, "sh", p], p)
+
+
+def pathword(t, path):
+    """A path as a command's word gives it: on Windows backslashed."""
+    return path.replace("/", "\\") if t.host.windows else path
+
+
+def relword(t, rel):
+    """A relative path word led by ./ (cmdpathword)."""
+    return (".\\" + rel.replace("/", "\\")) if t.host.windows else "./" + rel
+
+
+def showline(argv):
+    """What a command runs, as its ask and record show it (cmdshowline):
+    the program's base name, then each word quoted for a POSIX shell
+    where it needs it."""
+    out = []
+    for i, w in enumerate(argv):
+        if not i:
+            w = re.split(r"[/\\]", w)[-1]
+        if w and all(c.isascii() and (c.isalnum() or c in "_-./=:,+%@") for c in w):
+            out.append(w)
+        else:
+            out.append("'" + w.replace("'", "'\\''") + "'")
+    return " ".join(out)
+
+
+def addconfig(t, text):
+    t.host.write(t.config, t.host.read(t.config) + text)
+
+
+def prefixes(t, sid):
+    return [e for e in logged(t, sid) if e["ev"] == "prefix"]
+
+
+@scenario(bound=20)
+def command_run(t):
+    """A [command] is a tool of its own: its schema shows the usage without
+    its hidden words; a call's words are matched and normalized, hidden
+    words go at their place, a command line's program name is dropped and
+    an array's only when nothing else matches; a mismatch answers with the
+    usage, a shell's syntax is refused, path words are made safe, a path
+    outside is not given, and tool.start records what ran. On Windows the
+    program is busybox's sh running the script, its usage's head busybox,
+    and path words take backslashes."""
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    head, hid, pre = P.head, P.hidden, P.pre
+    t.host.mkdir(t.host.join(t.work, "src"))
+    t.put("@x", "")
+    t.put("-y", "")
+    addconfig(t, f"[command lister]\nprogram = {P.program}\ndescription = Prints its words\n"
+                 f"usage = {head} {hid}{{--hidden-word}} [-in] [-m <n:int>] [--] <pattern> "
+                 "[<path:read>...]\n"
+                 f"[command counter]\nprogram = {P.program}\nusage = counter {hid}<n:int>\n")
+    r = t.run(timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    shown = f"{head} [-in] [-m <n:int>] [--] <pattern> [<path:read>...]"
+
+    body = t.requests()[0]["body"]
+    fns = {x["function"]["name"]: x["function"] for x in body.get("tools", [])}
+    t.check("lister" in fns and "counter" in fns, f"offered {list(fns)}")
+    if "lister" in fns:
+        f = fns["lister"]
+        t.check(f.get("description") == "Prints its words\n" + shown,
+                f"described {f.get('description')!r}")
+        params = f.get("parameters", {})
+        t.check(params.get("properties", {}).get("args", {}).get("type") == "array" and
+                params.get("required") == ["args"], f"parameters {params}")
+    t.check("only with the file tools and your commands" in fake_provider.system_of(body),
+            "the prompt names commands")
+
+    starts = r.all("tool.start")
+    ends = r.all("tool.end")
+    t.check(len(starts) == 8 and len(ends) == 8, f"{len(ends)} calls")
+    if len(ends) < 8:
+        return
+    cwd = starts[0]["cwd"].replace("\\", "/")  # as the guard and busybox's pwd give it
+    argvs = [s.get("argv") for s in starts]
+    want = [
+        pre + ["--hidden-word", "-i", "-n", "--", "foo"],
+        pre + ["--hidden-word", "-m", "7", "--", "foo", "src"],
+        pre + ["--hidden-word", "-n", "--", head, "foo"],
+        pre + ["5"],
+        None,
+        None,
+        pre + ["--hidden-word", "--", "foo", relword(t, "@x"), relword(t, "-y")],
+        None,
+    ]
+    for i, w in enumerate(want):
+        t.check(argvs[i] == w, f"call {i}: argv {argvs[i]}, not {w}")
+        if w:
+            lines = "".join(f"[{x}]\n" for x in w[len(pre):])
+            t.check(ends[i]["status"] == "ok" and ends[i]["text"].startswith(lines) and
+                    f"cwd={cwd}\n" in ends[i]["text"], f"call {i}: {ends[i]}")
+    t.check(starts[6].get("paths") == [{"path": cwd + "/@x", "use": "read"},
+                                       {"path": cwd + "/-y", "use": "read"}],
+            f"paths {starts[6].get('paths')}")
+    t.check("args was a string, taken as a command line, and its first word, "
+            f"{head}, names the program" in ends[1].get("repair", ""),
+            f"the line's repair {ends[1].get('repair')!r}")
+    t.check("is the command's own name, which args leaves out: it was dropped"
+            in ends[3].get("repair", ""), f"the dropped name {ends[3].get('repair')!r}")
+    t.check("repair" not in ends[2], f"kept as given {ends[2]}")
+    bad = ends[4]["text"]
+    t.check(ends[4]["status"] == "error" and
+            bad.startswith('Invalid arguments for tool "lister", so it was not run:\n') and
+            "unknown option -x" in bad and f"Usage:\n{shown}\n" in bad and
+            "hidden-word" not in bad, f"mismatch {bad!r}")
+    t.check(ends[5]["status"] == "error" and "no shell here" in ends[5]["text"],
+            f"no shell {ends[5]}")
+    t.check(ends[7]["status"] == "denied", f"outside {ends[7]}")
+
+
+@scenario(bound=30)
+def command_roles(t):
+    """Commands come with roles as MCP tools do: a role naming one has it,
+    a role with no tools has every one, * -NAME takes it away, explore
+    has none, and a call to one not offered says so; the task tool lists
+    each role's commands. A built-in model's session with no role or
+    tools has none, though a role gives it its commands."""
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    addconfig(t, f"[command lister]\nprogram = {P.program}\nusage = lister {P.hidden}<word>\n"
+                 "[role named]\ndescription = Named\ntools = read lister\n"
+                 "[role nolist]\ndescription = No list\n"
+                 "[role notit]\ndescription = Not it\ntools = * -lister\n"
+                 "[endpoint g]\nkind = builtin\n")
+    r = t.run(timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    own, kids = r.sessions()
+    t.check(sorted(k["role"] for k in kids) == ["explore", "named", "nolist", "notit"],
+            f"kids {kids}")
+    ends = r.all("tool.end", own)
+    t.check(len(ends) == 4, f"{len(ends)} tasks")
+    if len(ends) == 4:
+        said = [report(e["text"]) or "" for e in ends]
+        t.check(said[0].startswith("yes: [hi]\n"), f"named {said[0]!r}")
+        t.check(said[1].startswith("yes: [hi]\n"), f"no list {said[1]!r}")
+        for i in (2, 3):
+            t.check(said[i].startswith("no: ") and
+                    "[command lister] is not among this session's tools" in said[i],
+                    f"not offered {said[i]!r}")
+    body = t.requests()[0]["body"]
+    t.check("lister" in fake_provider.tool_names(body), "the parent has it")
+    task = [x["function"]["description"] for x in body.get("tools", [])
+            if x["function"]["name"] == "task"]
+    desc = task[0] if task else ""
+    lines = {ln.split(":")[0]: ln for ln in desc.splitlines() if ln.startswith("- ")}
+    t.check(lines.get("- named", "").endswith("Named (tools: read, lister)"),
+            f"named {lines.get('- named')!r}")
+    t.check(lines.get("- nolist", "").endswith("No list (every tool)"),
+            f"no list {lines.get('- nolist')!r}")
+    notit = lines.get("- notit", "")
+    t.check("(tools: read, write" in notit and "lister" not in notit, f"not it {notit!r}")
+
+    h = t.headless()
+    try:
+        def offered(**kw):
+            sid = h.call("new", cwd=t.work, **kw)["sid"]
+            pre = prefixes(t, sid)[0]
+            names = [c["name"] for c in pre.get("commands", [])]
+            return names, "\"lister\"" in pre["tools"]
+        got = offered(model="gemma-4-e2b", endpoint="g")
+        t.check(got == ([], False), f"small: {got}")
+        got = offered(model="gemma-4-e2b", endpoint="g", role="named")
+        t.check(got == (["lister"], True), f"small with a role: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_listing": {"meta": {"n_ctx": 25500, "n_ctx_train": 262144}}},
+          bound=40, alone=True)
+def command_resolve(t):
+    """A command's program is found as the prefix is built and again at
+    every call: one where the agent may write is not offered, with a
+    warning, and a PATH entry there is passed over, in the search and in
+    the PATH it runs with. Reopened after the settings changed, a call
+    to one whose program is gone, whose usage changed, or whose name now
+    finds another program is refused; a compaction offers them as they
+    are, and warns of one it drops. On Windows the programs are copies
+    of busybox.exe, busybox-NAME.exe, found by NAME with no .exe."""
+    work, base = t.work, t.base
+    inwork = argvprog(t, work, "tool", copy=True)
+    argvprog(t, t.host.join(work, "bin"), "mytool", copy=True)
+    mytool = argvprog(t, t.host.join(base, "bin2"), "mytool", copy=True)
+    mover = argvprog(t, t.host.join(base, "bin2"), "mover", copy=True)
+    mover2 = argvprog(t, t.host.join(base, "bin4"), "mover", copy=True)
+    goner = argvprog(t, t.host.join(base, "bin3"), "goner", copy=True)
+    editor = argvprog(t, t.host.join(base, "bin3"), "editor", copy=True)
+    addconfig(t, f"[tools]\npath_prepend = {work}/bin\npath_append = {base}/bin2\n"
+                 f"[command inwork]\nprogram = {inwork.program}\n"
+                 f"usage = inwork {inwork.hidden}<w>\n"
+                 f"[command onpath]\nprogram = {mytool.head}\n"
+                 f"usage = {mytool.head} {mytool.hidden}<w>\n"
+                 f"[command gone]\nprogram = {goner.program}\nusage = gone {goner.hidden}<w>\n"
+                 f"[command edited]\nprogram = {editor.program}\n"
+                 f"usage = edited {editor.hidden}<w>\n"
+                 f"[command moved]\nprogram = {mover.head}\nusage = moved {mover.hidden}<w>\n")
+    r = t.run(timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    sid, _ = r.sessions()
+    warns = [n["text"] for n in r.all("note") if n.get("level") == "warn"]
+    t.check(any(f"[command inwork]: {inwork.program} is in a directory the agent may write "
+                "to, so the agent is not offered it" in w for w in warns), f"warned {warns}")
+    names = fake_provider.tool_names(t.requests()[0]["body"])
+    t.check([x for x in names if x in ("inwork", "onpath", "gone", "edited", "moved")] ==
+            ["onpath", "gone", "edited", "moved"], f"offered {names}")
+    starts = r.all("tool.start")
+    ends = r.all("tool.end")
+    t.check(len(starts) == 2 and len(ends) == 2, f"{len(ends)} calls")
+    if len(ends) == 2:
+        t.check(starts[0].get("argv") == mytool.pre + ["x"],
+                f"onpath {starts[0].get('argv')}")
+        path = next((x for x in ends[0]["text"].splitlines() if x.startswith("PATH=")), "")
+        if t.host.windows:
+            # As busybox's sh shows it, and in any case
+            path = path.replace("\\", "/").lower()
+            t.check(path and f"{work}/bin;".lower() not in path + ";" and
+                    f"{base}/bin2".lower() in path, f"its PATH {path!r}")
+        else:
+            t.check(path and f"{work}/bin" not in path and f"{base}/bin2" in path,
+                    f"its PATH {path!r}")
+        t.check(starts[1].get("argv") == mover.pre + ["x"], f"moved {starts[1].get('argv')}")
+
+    hostremove(t, goner.program)
+    goner, mover, mover2 = goner.program, mover.program, mover2.program
+    conf = t.host.read(t.config)
+    conf = conf.replace(f"usage = edited {editor.hidden}<w>\n",
+                        f"usage = edited {editor.hidden}<w> <v>\n")
+    conf = conf.replace(f"path_prepend = {work}/bin\n", f"path_prepend = {base}/bin4\n")
+    t.host.write(t.config, conf)
+    r = t.run("again", resume=sid, timeout=60)
+    t.check(r.rc == 0, f"again: exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    want = [
+        ("denied", f"Not run: gone's program, {goner}, is gone."),
+        ("denied", "Not run: [command edited] changed in the settings since this "
+                   "session began; a new session has the new one."),
+        ("denied", f"Not run: moved's program is now {mover2}, not {mover} as when "
+                   "this session began; a new session has the new one."),
+    ]
+    t.check(len(ends) == 4, f"again: {len(ends)} calls")
+    if len(ends) == 4:
+        for i, (status, text) in enumerate(want):
+            t.check((ends[i]["status"], ends[i]["text"]) == (status, text),
+                    f"again {i}: {ends[i]}")
+        t.check(ends[3]["status"] == "ok" and ends[3]["text"].startswith("[y]\n"),
+                f"onpath still {ends[3]}")
+
+    bigfiles(t, 8, 150)
+    r = t.run("read them", resume=sid, timeout=60)
+    t.check(r.rc == 0, f"read: exit {r.rc}: {r.stderr}")
+    t.check(len(r.all("compact")) == 1, f"compacted {r.all('compact')}")
+    warns = [n["text"] for n in r.all("note") if n.get("level") == "warn"]
+    t.check(any(f"[command gone]: {goner} is not a file" in w for w in warns),
+            f"the dropped one told {warns}")
+    pre = prefixes(t, sid)
+    t.check(len(pre) == 2, f"{len(pre)} prefixes")
+    cmds = {c["name"]: c for c in pre[-1].get("commands", [])}
+    t.check(list(cmds) == ["onpath", "edited", "moved"], f"offered then {list(cmds)}")
+    t.check(cmds.get("edited", {}).get("forms") == [f"edited {editor.hidden}<w> <v>"] and
+            cmds.get("moved", {}).get("program") == mover2, f"as they are {cmds}")
+
+
+@scenario(bound=20)
+def command_reopen(t):
+    """A session reopened offers its commands as its prefix logged them,
+    and runs them."""
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    prog = P.program
+    addconfig(t, f"[command lister]\nprogram = {prog}\nusage = lister {P.hidden}<word>\n")
+    r = t.run("alpha", timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    sid, _ = r.sessions()
+    ends = r.all("tool.end")
+    t.check(ends and ends[0]["status"] == "ok" and ends[0]["text"].startswith("[alpha]\n"),
+            f"first {ends}")
+    r = t.run("beta", resume=sid, timeout=60)
+    t.check(r.rc == 0, f"reopened: exit {r.rc}: {r.stderr}")
+    starts = r.all("tool.start")
+    ends = r.all("tool.end")
+    t.check(starts and starts[0].get("argv") == P.pre + ["beta"], f"reopened {starts}")
+    t.check(ends and ends[0]["status"] == "ok" and ends[0]["text"].startswith("[beta]\n"),
+            f"reopened {ends}")
+    pre = prefixes(t, sid)
+    t.check(len(pre) == 1 and pre[0].get("commands") ==
+            [{"name": "lister", "program": prog, "value": prog,
+              "forms": [f"lister {P.hidden}<word>"], "timeout": 120}],
+            f"logged {[p.get('commands') for p in pre]}")
+
+
+def cmdgo(h, sid, *calls):
+    h.send("prompt", sid=sid, text=json.dumps(calls))
+
+
+@scenario(bound=40)
+def command_guard(t):
+    """A command's paths go through the guard. Attended: a read outside
+    asks, saying what would run, and always grants it; several outside
+    paths in one call ask one after another, ID/ask then ID/ask.2, the
+    same path once, and a stale answer is refused; a path holding a deny
+    is refused unasked, for a read and for a write, and so is one holding
+    other sessions' worktrees while one exists, and on Windows a call
+    while the working directory holds a DLL; a write word is absolute; the
+    configuration's file, and a directory holding it, are asked about
+    every time, with no always; turning on Bypass mid-ask
+    runs the command, and Bypass refuses a write over the state
+    directory and a denied path. Unattended, an outside path is denied."""
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    pw = lambda p: pathword(t, p)
+    out = t.host.join(t.base, "out")
+    for d in "abcde":
+        t.host.mkdir(t.host.join(out, d))
+    sec = t.host.join(t.work, "secret")
+    t.host.mkdir(sec)
+    addconfig(t, f"[command lister]\nprogram = {P.program}\n"
+                 f"usage = lister {P.hidden}[<path:read>...]\n"
+                 f"[command writer]\nprogram = {P.program}\n"
+                 f"usage = writer {P.hidden}-o <out:write> [<src:read>...]\n")
+    a, b, c, d, e = (t.host.join(out, x) for x in "abcde")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        r = h.call("grant", sid=sid, path=sec, access="deny")
+        t.check(r.get("ok") == 1, f"denied: {r}")
+
+        # A read outside, allowed for good
+        cmdgo(h, sid, ["lister", {"args": [a]}])
+        ask = nextask(h, sid)
+        t.check(ask["req"].endswith("/ask") and ask["tool"] == "lister" and
+                ask.get("use") == "read" and ask["kind"] == "path" and
+                ask["path"] == a and ask.get("always") == a and
+                ask.get("access") == "read", f"the ask {ask}")
+        t.check(ask["detail"].startswith(f"lister's read of {a} is outside the "
+                                         "working directory ") and
+                ask["detail"].endswith("\nIt would run: " + showline(P.pre + [pw(a)])),
+                f"its detail {ask['detail']!r}")
+        h.call("answer", sid=sid, req=ask["req"], decision="always")
+        ended(h, sid, 1)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and end["text"].startswith(f"[{pw(a)}]\n"),
+                f"ran {end}")
+        g = [x for x in logged(t, sid) if x["ev"] == "grant" and x.get("path") == a]
+        t.check(g and not g[0].get("write"), f"granted {g}")
+        logask = [x for x in logged(t, sid) if x["ev"] == "ask"]
+        t.check(logask and logask[0].get("use") == "read", f"logged {logask}")
+
+        # Chained asks, one path twice, a stale answer
+        seen = len(h.all("ask", sid))
+        cmdgo(h, sid, ["lister", {"args": [a, b, c, b]}])
+        one = nextask(h, sid, ask["seq"])
+        t.check(one["path"] == b and one["req"].endswith("/ask"), f"first {one}")
+        h.call("answer", sid=sid, req=one["req"], decision="allow")
+        two = nextask(h, sid, one["seq"])
+        t.check(two["path"] == c and two["req"] == one["req"] + ".2", f"second {two}")
+        r = h.call("answer", sid=sid, req=one["req"], decision="allow")
+        t.check(r.get("ok") == 0 and "no such request" in r.get("err", ""), f"stale {r}")
+        h.call("answer", sid=sid, req=two["req"], decision="allow")
+        ended(h, sid, 2)
+        t.check(len(h.all("ask", sid)) == seen + 2, f"asks {h.all('ask', sid)[seen:]}")
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and
+                end["text"].startswith(f"[{pw(a)}]\n[{pw(b)}]\n[{pw(c)}]\n[{pw(b)}]\n"),
+                f"ran {end}")
+
+        # Refused unasked: a deny under the path, a read's and a write's;
+        # a write inside runs, its word absolute
+        seen = len(h.all("ask", sid))
+        cmdgo(h, sid, ["lister", {"args": ["."]}], ["writer", {"args": ["-o", "."]}],
+              ["writer", {"args": ["-o", "new.txt"]}])
+        ended(h, sid, 3)
+        t.check(len(h.all("ask", sid)) == seen, "nothing asked")
+        ends = h.all("tool.end", sid)[-3:]
+        starts = h.all("tool.start", sid)[-3:]
+        for i, x in enumerate(ends[:2]):
+            t.check(x["status"] == "denied" and x["text"].startswith("Not run: ") and
+                    f" (args[{i}]) holds " in x["text"] and
+                    "/secret, which the user denied, and" in x["text"], f"deny {i}: {x}")
+        cwd = starts[2]["cwd"].replace("\\", "/")  # as the guard gives it
+        t.check(starts[2].get("argv") == P.pre + ["-o", pw(cwd + "/new.txt")] and
+                starts[2].get("paths") == [{"path": cwd + "/new.txt", "use": "write"}],
+                f"absolute {starts[2]}")
+        t.check(ends[2]["status"] == "ok", f"wrote {ends[2]}")
+
+        # The configuration: asked each time, with no always (the deny,
+        # which the directory holding it holds too, gone for now)
+        h.call("grant", sid=sid, path=sec, access="none")
+        last = h.all("ask", sid)[-1]["seq"]
+        cmdgo(h, sid, ["writer", {"args": ["-o", t.config]}],
+              ["writer", {"args": ["-o", t.config]}], ["writer", {"args": ["-o", t.base]}])
+        k1 = nextask(h, sid, last)
+        t.check(k1["path"] == t.config and "always" not in k1 and k1.get("use") == "write"
+                and "Prospero's own configuration" in k1["detail"], f"config {k1}")
+        r = h.call("answer", sid=sid, req=k1["req"], decision="always")
+        t.check(r.get("ok") == 0, f"no always {r}")
+        h.call("answer", sid=sid, req=k1["req"], decision="allow")
+        k2 = nextask(h, sid, k1["seq"])
+        t.check(k2["path"] == t.config and "always" not in k2, f"again {k2}")
+        h.call("answer", sid=sid, req=k2["req"], decision="deny")
+        k3 = nextask(h, sid, k2["seq"])
+        t.check(k3["path"] == t.base and "always" not in k3 and
+                "Prospero's own configuration" in k3["detail"], f"holding it {k3}")
+        h.call("answer", sid=sid, req=k3["req"], decision="deny")
+        ended(h, sid, 4)
+        st = [x["status"] for x in h.all("tool.end", sid)[-3:]]
+        t.check(st == ["ok", "denied", "denied"], f"statuses {st}")
+
+        # Refused unasked: a path holding other sessions' worktrees, but
+        # only while one is there: an empty directory gives nothing away
+        wts = t.host.join(t.work, ".prospero", "worktrees")
+        t.host.mkdir(wts)
+        cmdgo(h, sid, ["lister", {"args": ["."]}])
+        ended(h, sid, 5)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok", f"empty worktrees {end}")
+        t.host.mkdir(t.host.join(wts, "other"))
+        cmdgo(h, sid, ["lister", {"args": ["."]}])
+        ended(h, sid, 6)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "denied" and end["text"].startswith("Not run: ") and
+                "/.prospero/worktrees, other sessions' worktrees, and lister would be "
+                "given all of it." in end["text"], f"worktrees {end}")
+        rmtree(t, t.host.join(t.work, ".prospero"))
+
+        # On Windows refused unasked while the working directory holds a
+        # DLL, which the program could load (on POSIX it runs)
+        t.put("x.DLL", "")
+        cmdgo(h, sid, ["lister", {"args": ["."]}])
+        ended(h, sid, 7)
+        end = h.all("tool.end", sid)[-1]
+        if t.host.windows:
+            t.check(end["status"] == "denied" and end["text"] ==
+                    "Not run: the working directory holds x.DLL, which lister could load "
+                    "in place of a library of its own; on Windows a command runs only "
+                    "where its working directory holds no DLL.", f"a DLL {end}")
+        else:
+            t.check(end["status"] == "ok", f"a .DLL on POSIX {end}")
+        hostremove(t, t.host.join(t.work, "x.DLL"))
+        cmdgo(h, sid, ["lister", {"args": ["."]}])
+        ended(h, sid, 8)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok", f"the DLL gone {end}")
+
+        # Bypass mid-ask runs it; then it refuses the state directory's
+        # holder, and a denied path
+        last = k3["seq"]
+        cmdgo(h, sid, ["lister", {"args": [d]}], ["writer", {"args": ["-o", t.base]}])
+        k4 = nextask(h, sid, last)
+        t.check(k4["path"] == d, f"asked {k4}")
+        t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
+        ended(h, sid, 9)
+        ends = h.all("tool.end", sid)[-2:]
+        t.check(ends[0]["status"] == "ok" and ends[0]["text"].startswith(f"[{pw(d)}]\n"),
+                f"ran {ends[0]}")
+        t.check(ends[1]["status"] == "denied" and
+                "would write anywhere in it, and it holds the harness's state directory"
+                in ends[1]["text"], f"state {ends[1]}")
+        h.call("grant", sid=sid, path=sec, access="deny")
+        cmdgo(h, sid, ["lister", {"args": [sec]}])
+        ended(h, sid, 10)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "denied" and "Permissions pane" in end["text"],
+                f"denied path {end}")
+        t.check(h.all("ask", sid)[-1]["seq"] == k4["seq"], "no more asks")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    r = t.run(json.dumps([["lister", {"args": [e]}]]), timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    end = r.all("tool.end")
+    t.check(end and end[0]["status"] == "denied" and "non-interactive" in end[0]["text"]
+            and end[0]["text"].startswith(f"Permission denied: lister's read of {e}"),
+            f"unattended {end}")
+
+
+@scenario(bound=20)
+def command_plan(t):
+    """In plan mode a command's read runs, a write value outside what plan
+    mode allows is refused, and one in the session's scratch runs."""
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    t.host.mkdir(t.host.join(t.work, "src"))
+    addconfig(t, f"[command lister]\nprogram = {P.program}\n"
+                 f"usage = lister {P.hidden}[<path:read>...]\n"
+                 f"[command writer]\nprogram = {P.program}\n"
+                 f"usage = writer {P.hidden}-o <out:write>\n")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
+                     plan=1)["sid"]
+        scratch = logged(t, sid)[0]["scratch"]
+        notes = scratch + "/notes.txt"
+        cmdgo(h, sid, ["lister", {"args": ["src"]}], ["writer", {"args": ["-o", "out.txt"]}],
+              ["writer", {"args": ["-o", notes]}])
+        ended(h, sid, 1)
+        ends = h.all("tool.end", sid)
+        st = [x["status"] for x in ends]
+        t.check(st == ["ok", "denied", "ok"], f"statuses {st}: {ends}")
+        if len(ends) == 3:
+            t.check(ends[0]["text"].startswith("[src]\n"), f"read {ends[0]}")
+            t.check("plan mode" in ends[1]["text"].lower(), f"why {ends[1]}")
+            t.check(ends[2]["text"].startswith(f"[-o]\n[{pathword(t, notes)}]\n"),
+                    f"scratch {ends[2]}")
+        t.check(not h.all("ask", sid), f"nothing asked {h.all('ask', sid)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def command_job(t):
+    """A command still running at its timeout becomes a job where the
+    session has the job tools, its end told; where it has none, it is
+    killed, with the command's own text. The user moves one to the
+    background (with no job tools too, then told without them), stops
+    one, and cancels a turn running one. On Windows the program is
+    busybox.exe, its sleep applet a hidden word."""
+    if t.host.windows:
+        sleep, hid = busybox(t), "{sleep} "
+    else:
+        sleep, hid = "/bin/sleep", ""
+    addconfig(t, f"[command nap]\nprogram = {sleep}\nusage = nap {hid}<secs:int>\ntimeout = 1\n"
+                 f"[command doze]\nprogram = {sleep}\nusage = doze {hid}<secs:int>\n"
+                 "[role nojobs]\ndescription = No jobs\ntools = read nap doze\n")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        cmdgo(h, sid, ["nap", {"args": ["3"]}])
+        ended(h, sid, 1)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "background" and end.get("job") == 1 and
+                "job_output" in end["text"] and end["ms"] < 2500, f"a job {end}")
+        je = h.wait(lambda x: x.get("ev") == "job.end" and x.get("sid") == sid)
+        t.check(je["status"] == "exited" and je.get("exit") == 0, f"job.end {je}")
+        ended(h, sid, 2)
+        t.check(h.all("notice", sid)[-1]["kind"] == "job", "told of its end")
+
+        cmdgo(h, sid, ["doze", {"args": ["30"]}])
+        start = h.wait(lambda x: x.get("ev") == "tool.start" and x.get("sid") == sid and
+                       x.get("name") == "doze")
+        time.sleep(0.5)
+        r = h.call("call.stop", sid=sid, call=start["call"])
+        t.check(r.get("ok") == 1, f"stopped {r}")
+        ended(h, sid, 3)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "stopped" and "job" not in end, f"stopped {end}")
+
+        cmdgo(h, sid, ["doze", {"args": ["30"]}])
+        start = h.wait(lambda x: x.get("ev") == "tool.start" and x.get("sid") == sid and
+                       x["seq"] > start["seq"])
+        time.sleep(0.5)
+        h.call("cancel", sid=sid)
+        te = ended(h, sid, 4)
+        t.check(te["why"] == "cancel", f"cancelled {te}")
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "cancelled", f"its call {end}")
+
+        nj = h.call("new", cwd=t.work, model=t.model, endpoint="fake", role="nojobs")["sid"]
+        cmdgo(h, nj, ["nap", {"args": ["3"]}])
+        ended(h, nj, 1)
+        end = h.all("tool.end", nj)[-1]
+        t.check(end["status"] == "timeout" and "job" not in end and
+                "[timed out after 1 seconds: the command was killed. Give it less to do "
+                "at once, as fewer or narrower paths]" in end["text"], f"killed {end}")
+        t.check(not h.all("job.start", nj), "no job")
+
+        cmdgo(h, nj, ["doze", {"args": ["2"]}])
+        start = h.wait(lambda x: x.get("ev") == "tool.start" and x.get("sid") == nj and
+                       x.get("name") == "doze")
+        time.sleep(0.5)
+        r = h.call("background", sid=nj, call=start["call"])
+        t.check(r.get("ok") == 1, f"moved {r}")
+        end = h.wait(lambda x: x.get("ev") == "tool.end" and x.get("sid") == nj and
+                     x["seq"] > start["seq"])
+        t.check(end["status"] == "background" and end.get("job") == 1 and
+                "job_output" not in end["text"] and "job_kill" not in end["text"],
+                f"moved, no job tools {end}")
+        ended(h, nj, 2)
+        je = h.wait(lambda x: x.get("ev") == "job.end" and x.get("sid") == nj)
+        t.check(je["status"] == "exited", f"job.end {je}")
+        ended(h, nj, 3)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=20)
 def shell_profile(t):
     """[tools] shell names a [shell] section: commands find programs in
@@ -3272,6 +3927,102 @@ def builtin_basic(t):
             break
         time.sleep(0.1)
     t.check(biat(t, t.host.read(job) or "", "sub"), f"the job in sub: {t.host.read(job)!r}")
+
+
+@scenario(bound=60)
+def builtin_guard(t):
+    """bash (builtin) holds what a command names itself to the guard
+    (the access hook): a write inside the workspace goes, one outside,
+    through a link out, or in a read grant fails with a reason that
+    sends the agent to the file tools, and one in a write grant goes;
+    /dev/null is no file; a deny holds reads, tests, globs and cd too;
+    a background job is held as well; a program the command runs is
+    not; plan mode writes nothing in the workspace; Bypass writes
+    outside, but never in a deny."""
+    builtinconf(t)
+    out = t.host.join(t.base, "outside")
+    t.host.mkdir(out)
+    sec = t.host.join(t.work, "secret")
+    t.host.mkdir(sec)
+    t.host.write(t.host.join(sec, "key"), "hush-7f3a\n")
+    t.host.mkdir(t.host.join(t.work, "sub"))
+    q = lambda p: shlex.quote(p.replace("\\", "/"))
+    h = t.headless()
+    try:
+        builtinon(h)
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+
+        def run(cmd):
+            return bish(t, h, sid, cmd)["text"]
+
+        why = "outside your workspace; write it with the file tools"
+        got = run("echo in >sub/in.txt; echo rc=$?")
+        t.check("rc=0" in got and t.host.read(t.host.join(t.work, "sub", "in.txt")) == "in\n",
+                f"a write inside: {got!r}")
+        got = run(f"echo x >{q(out)}/f; echo rc=$?")
+        t.check("rc=1" in got and why in got and t.host.read(t.host.join(out, "f")) is None,
+                f"a write outside: {got!r}")
+        got = run(f"echo x >>{q(out)}/f; mv sub/in.txt {q(out)}/moved; echo rc=$?")
+        t.check(why in got, f"an append outside: {got!r}")
+        t.check(t.host.read(t.host.join(out, "moved")) is not None,
+                "a program (mv) is not held")
+        got = run("echo x >/dev/null; echo rc=$?")
+        t.check("rc=0" in got, f"/dev/null: {got!r}")
+        if not t.host.windows:
+            os.symlink(out, os.path.join(t.work, "away"))
+            got = run("echo x >away/g; echo rc=$?")
+            t.check("rc=1" in got and why in got, f"a write through a link out: {got!r}")
+
+        # Grants: for reads only, then for writes
+        t.check(h.call("grant", sid=sid, path=out, access="read").get("ok") == 1, "read grant")
+        got = run(f"echo x >{q(out)}/r; echo rc=$?")
+        t.check("rc=1" in got and why in got, f"a write in a read grant: {got!r}")
+        t.check(h.call("grant", sid=sid, path=out, access="write").get("ok") == 1, "write grant")
+        got = run(f"echo x >{q(out)}/w; echo rc=$?")
+        t.check("rc=0" in got and t.host.read(t.host.join(out, "w")) == "x\n",
+                f"a write in a write grant: {got!r}")
+        h.call("grant", sid=sid, path=out, access="none")
+
+        # A background job is held too
+        got = run({"command": f"echo x >{q(out)}/job; echo job-rc=$? >sub/job.rc",
+                   "background": True})
+        for _ in range(50):
+            if t.host.read(t.host.join(t.work, "sub", "job.rc")):
+                break
+            time.sleep(0.1)
+        t.check((t.host.read(t.host.join(t.work, "sub", "job.rc")) or "").strip() == "job-rc=1"
+                and t.host.read(t.host.join(out, "job")) is None, f"a job: {got!r}")
+
+        # A deny holds what the command names, reads too
+        t.check(h.call("grant", sid=sid, path=sec, access="deny").get("ok") == 1, "deny")
+        got = run("cat <secret/key; echo rc=$?")
+        t.check("hush-7f3a" not in got and "denied by the user" in got,
+                f"a read in a deny: {got!r}")
+        got = run("test -e secret/key && echo yes || echo no")
+        t.check("no" in got, f"a test in a deny: {got!r}")
+        got = run("echo secret/*")
+        t.check("secret/*" in got and "secret/key" not in got, f"a glob in a deny: {got!r}")
+        got = run(f"cd secret; echo rc=$?; {WHERE}")
+        t.check("rc=1" in got and not biat(t, got, "secret"), f"cd into a deny: {got!r}")
+        got = run("cat <<EOF\nheredoc-ok\nEOF")
+        t.check("heredoc-ok" in got, f"a here-document: {got!r}")
+
+        # Plan mode writes nothing in the workspace
+        t.check(h.call("mode", sid=sid, mode="plan").get("ok") == 1, "plan mode")
+        got = run("echo x >sub/plan.txt; echo rc=$?")
+        t.check("rc=1" in got and "plan mode is on" in got and
+                t.host.read(t.host.join(t.work, "sub", "plan.txt")) is None,
+                f"a write in plan mode: {got!r}")
+
+        # Bypass writes outside, never in a deny
+        t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
+        got = run(f"echo x >{q(out)}/b; echo rc=$?")
+        t.check("rc=0" in got and t.host.read(t.host.join(out, "b")) == "x\n",
+                f"bypass outside: {got!r}")
+        got = run("echo x >secret/b; echo rc=$?")
+        t.check("rc=1" in got and "denied by the user" in got, f"bypass in a deny: {got!r}")
+    finally:
+        h.close()
 
 
 @scenario(conf={"_tools": {"auto_resume": 0}}, bound=20)
@@ -21156,7 +21907,12 @@ def term_close(t):
         tt.line("hup set")
         pid = int(tt.line("nohup ")[6:])
         h.send("term.close", tid=tt.tid)
-        t.check(waitfile(t, hup) == "hup\n", "the shell got SIGHUP")
+        # The probe's handler creates the file, then writes to it: wait
+        # for what it writes, not for the file
+        deadline = time.monotonic() + 5
+        while (got := t.host.read(hup)) != "hup\n" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        t.check(got == "hup\n", f"the shell got SIGHUP: {got!r}")
         t.check(t.host.alive(pid), "what ignored the hang-up lives on")
         t.host.killpid(pid)
         count = tt.records
@@ -22186,6 +22942,392 @@ def term_marks_bash(t):
         finally:
             if h:
                 h.close()
+
+
+@scenario(bound=120, posix=True)
+def builtin_term(t):
+    """bash (builtin) as the session's shell is its tabs' too, on macOS
+    and Linux: this program on the terminal (--bash --term), hooked as a
+    bash tab is, with the line editor, read -s, /dev/tty, ^C, a resize,
+    job control (^Z, fg, bg, notices, logout's warning) and exec; a
+    Close hangs it up and its jobs, its history saved, and what nohup
+    started or disown let go left running; a Kill ends all."""
+    builtinconf(t)
+    hist = t.host.join(t.base, "builtin-history")
+    home = hookhome(t, "home", {
+        ".bash_profile": "echo user-bash_profile\n. ~/.bashrc\n",
+        ".bashrc": f"echo user-bashrc\nPS1='p$ '\nHISTFILE='{hist}'\n",
+    })
+    h = t.headless(env={"HOME": home})
+    try:
+        builtinon(h)
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid)
+        r = tt.reply
+        t.check(r.get("kind") == "sh" and re.fullmatch(r"[0-9a-f]{32}", r.get("nonce") or ""),
+                f"reply {r}")
+        argv = r.get("argv") or []
+        t.check(len(argv) == 5 and argv[1:4] == ["--bash", "--term", "--init-file"] and
+                argv[4].endswith("/bashrc"), f"argv {argv}")
+        t.check(markwait(tt, 1) == ["A"], f"marks {marksof(tt)}")
+        t.check(startorder(tt) == ["bash_profile", "bashrc"], f"order {startorder(tt)}")
+        tt.type("echo v=${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}\r")
+        got = markline(tt, "v=").strip()
+        t.check(got == "v=5.3", f"version {got}")
+        markwait(tt, 4)
+        markrun(tt, "echo one; echo two", ["C", "D;0", "A"])
+        markrun(tt, "", ["D", "A"])
+        markrun(tt, "false", ["C", "D;1", "A"])
+        markrun(tt, "(exit 3)", ["C", "D;3", "A"])
+        odd = os.path.join(t.base, "odd %?#\x01 dir")
+        os.makedirs(odd)
+        markfolder(tt, odd)
+        markfolder(tt, t.work)
+
+        # The line editor: a key moves the cursor back before the X
+        promptwait(tt)
+        tt.type("echo ed=abc\x02\x02X\r")
+        got = markline(tt, "ed=")
+        t.check(got.strip() == "ed=aXbc", f"line editor: {got}")
+
+        # read -s echoes nothing, and /dev/tty is the tab
+        promptwait(tt)
+        tt.type("read -s v; echo got=$v\r")
+        tt.pump(lambda x: marksof(x)[-1:] == ["C"], 20, "read -s running")
+        tt.type("hush42\r")
+        got = markline(tt, "got=")
+        t.check(got.strip() == "got=hush42", f"read -s: {got}")
+        t.check(bytes(tt.data).count(b"hush42") == 1, "read -s echoed nothing")
+        promptwait(tt)
+        tt.type("echo tty-ok >/dev/tty\r")
+        markline(tt, "tty-ok")
+
+        # ^C ends the program in front, 130, and the shell goes on
+        promptwait(tt)
+        have = len(marksof(tt))
+        tt.type("sleep 30\r")
+        markwait(tt, have + 1)
+        # Busy while it runs, by its marks: its programs share its group
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy")
+        tt.type("\x03")
+        got = markwait(tt, have + 3)[have:]
+        t.check(got == ["C", "D;130", "A"], f"^C: marks {got}")
+        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy")
+
+        # A resize reaches the shell (checkwinsize) and its programs.
+        # The editor redraws its prompt, a B with no A, as bash's does.
+        promptwait(tt)
+        bs = marksof(tt, True).count("B")
+        h.send("term.resize", tid=tt.tid, cols=123, rows=40)
+        tt.pump(lambda x: marksof(x, True).count("B") > bs, 20, "the prompt redrawn")
+        tt.type("sleep 0.1; echo size=$COLUMNS:$(stty size)\r")
+        got = markline(tt, "size=")
+        t.check(got.strip() == "size=123:40 123", f"resize: {got}")
+
+        # Job control: -m is on, and suspend is refused
+        promptwait(tt)
+        tt.type("case $- in *m*) echo m=on;; *) echo m=off;; esac\r")
+        got = markline(tt, "m=")
+        t.check(got.strip() == "m=on", f"set -m: {got}")
+        promptwait(tt)
+        tt.type("suspend; echo s=$?\r")
+        got = markline(tt, "s=")
+        t.check(got.strip() == "s=1", f"suspend: {got}")
+
+        # ^Z stops the program in front, 148 (the library's numbering on
+        # both systems), and the shell goes on; fg brings it back, busy
+        # again, and ^C ends it
+        jobpid = t.host.join(t.base, "job-pid")
+        start = len(tt.data)
+        jobstop(tt, f"sh -c 'echo $$ >{jobpid}; exec sleep 30'", jobpid)
+        pid = pidwait(t, jobpid)
+        jobseen(tt, start, r"\[1\]\+\s+Stopped\s+sh -c", "Stopped")
+        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, stopped")
+        t.check(t.host.alive(pid), "the stopped job lives")
+        promptwait(tt)
+        have = len(marksof(tt))
+        tt.type("fg\r")
+        markwait(tt, have + 1)
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy after fg")
+        time.sleep(0.3)
+        tt.type("\x03")
+        got = markwait(tt, have + 3)[have:]
+        t.check(got == ["C", "D;130", "A"], f"fg, ^C: marks {got}")
+        t.check(t.gone([pid], 5), "^C ended the job fg brought back")
+
+        # bg: it runs on, behind, as the leader of a group of its own,
+        # apart from the shell's; kill %1 ends it, told at a prompt
+        bgpid = t.host.join(t.base, "bg-pid")
+        start = len(tt.data)
+        jobstop(tt, f"sh -c 'echo $$ >{bgpid}; exec sleep 30'", bgpid)
+        markrun(tt, "bg", ["C", "D;0", "A"])
+        jobseen(tt, start, r"\[1\]\+\s+sh -c .* &", "bg's line")
+        promptwait(tt)
+        tt.type("p=$(jobs -p); echo g=$(( $(ps -o pgid= -p $p) == p ))"
+                "$(( $(ps -o pgid= -p $$) == $$ ))$(ps -o stat= -p $p)\r")
+        got = markline(tt, "g=").strip()
+        t.check(re.fullmatch(r"g=11S\S*", got), f"bg's job's group: {got}")
+        start = len(tt.data)
+        markrun(tt, "kill %1; sleep 0.3", ["C", "D;0", "A"])
+        markrun(tt, "", ["D", "A"])
+        jobseen(tt, start, r"\[1\]\+\s+Terminated", "kill %1 told")
+
+        # A job that ends behind is told at the next prompt
+        start = len(tt.data)
+        markrun(tt, "sleep 0.2 &", ["C", "D;0", "A"])
+        markrun(tt, "sleep 0.5", ["C", "D;0", "A"])
+        jobseen(tt, start, r"\[1\]\+\s+Done\s+sleep 0\.2", "Done")
+
+        # A loop's program stops, and the loop breaks, as in bash; a
+        # function's stops, and the function goes on
+        for name, line, want in (
+                ("loop", "for i in 1 2; do {}; done; echo after=$?", "after=148"),
+                ("func", "f() {{ {}; echo infn=$?; }}; f", "infn=148")):
+            f = t.host.join(t.base, f"{name}-pid")
+            start = len(tt.data)
+            jobstop(tt, line.format(f"sh -c 'echo $$ >{f}; exec sleep 30'"), f, want="D;0")
+            jobseen(tt, start, want, f"^Z in a {name}")
+            jobseen(tt, start, r"\[1\]\+\s+Stopped", f"^Z in a {name}: Stopped")
+            markrun(tt, "kill %1; sleep 0.3", ["C", "D;0", "A"])
+            markrun(tt, "", ["D", "A"])
+
+        # A pipeline of programs stops whole, and fg gives its status.
+        # Stopped, its status is 128, as bash 5.3's is with a stage ended
+        jobstop(tt, "/usr/bin/true | sh -c 'sleep 1; exit 3'", want="D;128")
+        promptwait(tt)
+        tt.type("fg; echo p=$?\r")
+        got = markline(tt, "p=")
+        t.check(got.strip() == "p=3", f"a pipeline's fg: {got}")
+
+        # Its last stage gone, the terminal is the shell's again, and a ^C
+        # reaches the stages left: the prompt comes back at once
+        promptwait(tt)
+        have = len(marksof(tt))
+        tt.type("sh -c 'echo relay-a; sleep 30' | head -1\r")
+        markline(tt, "relay-a")
+        time.sleep(0.3)
+        tt.type("\x03")
+        got = markwait(tt, have + 3, 3)[have:]
+        t.check(got[0] == "C" and got[-1] == "A", f"^C relayed: marks {got}")
+
+        # A resize during wait interrupts nothing
+        promptwait(tt)
+        have = len(marksof(tt))
+        tt.type("sleep 1 & wait; echo w=$?\r")
+        markwait(tt, have + 1)
+        time.sleep(0.3)
+        h.send("term.resize", tid=tt.tid, cols=100, rows=30)
+        got = markline(tt, "w=")
+        t.check(got.strip() == "w=0", f"a resize during wait: {got}")
+
+        # read, shell code with the shell's own group in front, is busy
+        # by its marks, and ^Z there does nothing
+        promptwait(tt)
+        have = len(marksof(tt))
+        tt.type("read v; echo r=$v\r")
+        markwait(tt, have + 1)
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy in read")
+        time.sleep(0.3)
+        tt.type("\x1a")
+        until = time.monotonic() + 0.5
+        tt.pump(lambda x: time.monotonic() >= until, 5, "a moment")
+        t.check(marksof(tt)[have:] == ["C"] and tt.busy[-1:] == [1],
+                f"^Z in read: marks {marksof(tt)[have:]}, busy {tt.busy[-3:]}")
+        tt.type("xyz\r")
+        got = markline(tt, "r=")
+        t.check(got.strip() == "r=xyz", f"read after ^Z: {got}")
+        got = markwait(tt, have + 3)[have:]
+        t.check(got == ["C", "D;0", "A"], f"read: marks {got}")
+
+        # logout with a job stopped warns, and exit then leaves, the job
+        # hung up and continued
+        outpid = t.host.join(t.base, "logout-pid")
+        jobstop(tt, f"sh -c 'echo $$ >{outpid}; exec sleep 30'", outpid)
+        pid = pidwait(t, outpid)
+        start = len(tt.data)
+        markrun(tt, "logout", ["C", "D;1", "A"])
+        jobseen(tt, start, r"There are stopped jobs\.", "the warning")
+        promptwait(tt)
+        tt.type("exit\r")
+        end = tt.ended()
+        t.check(end.get("code") == 1, f"exit after the warning {end}")
+        t.check(t.gone([pid], 10), "the stopped job ended with the shell")
+
+        # A Close: the shell dies of the hang-up, its history saved; what
+        # nohup started and a disowned job live on, but a job running,
+        # one stopped, and a disowned background pipeline (in the shell's
+        # own group) end with it
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        shfile = t.host.join(t.base, "shell-pid")
+        markrun(tt, f"echo $$ >{shfile}", ["C", "D;0", "A"])
+        shpid = int(t.host.read(shfile))
+        files = {k: t.host.join(t.base, f"{k}-pid")
+                 for k in ("nohup", "disown", "running", "stopped", "pipe")}
+        job = "sh -c 'echo $$ >{}; exec sleep 60'"
+        pids = {}
+        try:
+            markrun(tt, f"nohup {job.format(files['nohup'])} >/dev/null 2>&1 &",
+                    ["C", "D;0", "A"])
+            markrun(tt, f"{job.format(files['disown'])} & disown", ["C", "D;0", "A"])
+            markrun(tt, f"{job.format(files['running'])} &", ["C", "D;0", "A"])
+            markrun(tt, f"{job.format(files['pipe'])} | cat & disown", ["C", "D;0", "A"])
+            jobstop(tt, job.format(files["stopped"]), files["stopped"])
+            for k, f in files.items():
+                pids[k] = pidwait(t, f)
+                t.check(pids[k], f"{k}'s pid")
+            markrun(tt, "echo marker-before-close", ["C", "D;0", "A"])
+            # At the prompt drawn whole: a hang-up during PROMPT_COMMAND
+            # loses the session's history, in bash too
+            promptwait(tt)
+            h.send("term.close", tid=tt.tid)
+            deadline = time.monotonic() + 10
+            while "marker-before-close" not in (t.host.read(hist) or ""):
+                t.check(time.monotonic() < deadline,
+                        f"history at close: {t.host.read(hist)!r}")
+                time.sleep(0.1)
+            t.check(t.gone([shpid], 10), "the shell ended with the hang-up")
+            for k in ("running", "stopped", "pipe"):
+                t.check(t.gone([pids[k]], 10), f"the {k} job ended with the hang-up")
+            time.sleep(0.3)
+            for k in ("nohup", "disown"):
+                t.check(t.host.alive(pids[k]), f"the {k} job lives on")
+        finally:
+            for k, f in files.items():
+                p = pids.get(k) or pidwait(t, f, 0.1)
+                if p and t.host.alive(p):
+                    t.host.killpid(p)
+
+        # A Close with a job in front: its group hangs up, its program's
+        # own background child too
+        script = t.host.join(t.base, "front.sh")
+        ppid, cpid = t.host.join(t.base, "front-pid"), t.host.join(t.base, "child-pid")
+        t.host.write(script, f"sh -c 'echo $$ >\"$1\"; exec sleep 60' x {cpid} &\n"
+                             f"echo $$ >{ppid}\nwait\n")
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        promptwait(tt)
+        tt.type(f"sh {script}\r")
+        front = [pidwait(t, f) for f in (ppid, cpid)]
+        try:
+            t.check(all(front), f"front's pids: {front}")
+            h.send("term.close", tid=tt.tid)
+            t.check(t.gone(front, 10), "the job in front ended with the hang-up")
+        finally:
+            for p in front:
+                if p and t.host.alive(p):
+                    t.host.killpid(p)
+
+        # A Kill ends everything the tab started, a disowned job too
+        kpid = t.host.join(t.base, "kill-pid")
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        markrun(tt, f"{job.format(kpid)} >/dev/null 2>&1 & disown", ["C", "D;0", "A"])
+        got = pidwait(t, kpid)
+        try:
+            t.check(got, "kill's job's pid")
+            promptwait(tt)
+            h.send("term.close", tid=tt.tid, kill=True)
+            t.check(t.gone([got], 10), "Kill ended the disowned job")
+        finally:
+            if got and t.host.alive(got):
+                t.host.killpid(got)
+
+        # exec: the program's status is the tab's, and the history the
+        # shell had is saved first
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        markrun(tt, "echo marker-before-exec", ["C", "D;0", "A"])
+        promptwait(tt)
+        tt.type("exec sh -c 'exit 7'\r")
+        end = tt.ended()
+        t.check(end.get("code") == 7, f"exec {end}")
+        t.check("marker-before-exec" in (t.host.read(hist) or ""),
+                f"history at exec: {t.host.read(hist)!r}")
+        h.close()
+
+        # With the agent kept out of terminals there is no screen for it,
+        # but a tab is still busy by its marks, through ^Z and fg
+        t.host.write(t.config, t.host.read(t.config) + "[terminal]\nagent = false\n")
+        h = t.headless(env={"HOME": home})
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        promptwait(tt)
+        offpid = t.host.join(t.base, "off-pid")
+        tt.type(f"sh -c 'echo $$ >{offpid}; exec sleep 30'\r")
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy, agent off")
+        waitfile(t, offpid, 10)
+        time.sleep(0.3)
+        tt.type("\x1a")
+        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, stopped, agent off")
+        promptwait(tt)
+        tt.type("fg\r")
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy after fg, agent off")
+        time.sleep(0.3)
+        tt.type("\x03")
+        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, agent off")
+        promptwait(tt)
+        tt.type("logout 0\r")  # $? is 130, which logout alone would give
+        end = tt.ended()
+        t.check(end.get("code") == 0, f"logout {end}")
+        h.close()
+
+        # Without the hooks a tab is busy by its foreground group: a
+        # program's, not the shell's
+        t.host.write(t.config, t.host.read(t.config) + "integration = false\n")
+        h = t.headless(env={"HOME": home})
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid)
+        t.check("nonce" not in tt.reply, f"integration off: {tt.reply}")
+        tt.type("echo ready\r")
+        markline(tt, "ready")
+        tt.type("sleep 30\r")
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy, unhooked")
+        tt.type("\x1a")
+        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, stopped, unhooked")
+        tt.type("kill -9 %1; sleep 0.3\r")
+        tt.type("exit 0\r")
+        end = tt.ended()
+        t.check(end.get("code") == 0, f"exit, unhooked {end}")
+    finally:
+        h.close()
+
+
+def jobseen(tt, start, pat, what, timeout=10):
+    """Until the tab's output after start, escapes out, matches pat."""
+    def has(x):
+        text = re.sub(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\r", b"",
+                      bytes(x.data[start:]))
+        return re.search(pat, text.decode(errors="replace"))
+    tt.pump(has, timeout, what)
+
+
+def pidwait(t, path, within=10):
+    """The pid a job's `echo $$ >path` wrote, whole, or None."""
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        got = t.host.read(path) or ""
+        if got.endswith("\n") and got.strip().isdigit():
+            return int(got)
+        time.sleep(0.05)
+    return None
+
+
+def jobstop(tt, line, pidfile=None, want="D;148"):
+    """Run line at the prompt and stop it with ^Z, once it runs (its pid
+    in pidfile, else a moment after its C): marks C, want, A."""
+    promptwait(tt)
+    have = len(marksof(tt))
+    tt.type(line + "\r")
+    markwait(tt, have + 1)
+    if pidfile:
+        got = pidwait(tt.t, pidfile)
+        tt.t.check(got, f"{line!r}: no pid in {pidfile}")
+    time.sleep(0.3)
+    tt.type("\x1a")
+    got = markwait(tt, have + 3)[have:]
+    tt.t.check(got == ["C", want, "A"], f"^Z on {line!r}: marks {got}")
 
 
 @scenario(bound=60, posix=True)

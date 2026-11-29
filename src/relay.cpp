@@ -244,7 +244,7 @@ static Str relaymachine(Arena *a, Str s)
 
 // A skill's description as an offer gives it, as the agent may read
 // it: on one line, of valid UTF-8 without control characters, at most
-// SKILL_DESC bytes.
+// SKILL_DESC bytes (skillcut).
 static Str relayskilldesc(Arena *a, Str s)
 {
     Buf b(a, s.len<SKILL_DESC ? s.len : (iz)SKILL_DESC);
@@ -259,7 +259,7 @@ static Str relayskilldesc(Arena *a, Str s)
             print(&b, Str(s.data+at, i-at));
         }
     }
-    return utf8head(skilloneline(a, finish(&b)), SKILL_DESC);
+    return skillcut(a, skilloneline(a, finish(&b)), SKILL_DESC);
 }
 
 // A value as an offer's layer may carry it: printable, on one line.
@@ -1281,7 +1281,8 @@ static void relaysend(Engine *e, Arena scratch, RelayServe *v)
     r.url       = url;
     r.headers   = authheaders(&scratch, &v->ep, v->accept,
                               v->ep.kind==EP_CLAUDE ? claudebeta :
-                              v->ep.wire==EP_ANTHROPIC ? v->beta : Str{});
+                              v->ep.wire==EP_ANTHROPIC ? v->beta : Str{},
+                              v->session);
     if (v->ep.kind == EP_CHATGPT) {
         r.headers = concat(&scratch, r.headers,
                            chatgptheaders(e, &scratch, &v->ep, v->session, 0));
@@ -1449,6 +1450,9 @@ static void relaysearch(Engine *e, Arena scratch, RelayServe *v)
     v->web   = w;
     v->webby = os_ticks(e->os) + (w->service==WEBS_ANTHROPIC ? 2*e->minute : e->minute/2);
 }
+
+// A relayed web call's id, which its endpoint may route and cache by.
+static Str relaysession(WebRun *w) { return w->v ? w->v->session : Str{}; }
 
 // A thin engine's page read: the URL, if web_fetch here would read it,
 // as GET as a session's, its response going back as it comes, for the

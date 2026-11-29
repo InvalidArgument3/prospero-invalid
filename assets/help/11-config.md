@@ -79,7 +79,8 @@ cannot choose what runs, so these are ignored in one:
 
 - plaintext secrets (a `key` not written as `env:NAME`), and secrets
   read from files (`file:PATH`);
-- `[remote]`, `[shell]`, `[mcp]`, `[desktop]` and `[web]` settings;
+- `[remote]`, `[shell]`, `[mcp]`, `[command]`, `[desktop]` and `[web]`
+  settings;
 - `[tools] path_prepend`, `path_append`, `shells` and `git`;
 - a `[tools] shell` other than `auto`, `sh`, `bash`, `powershell` or
   `cmd`;
@@ -279,7 +280,8 @@ and are asked to test their work, which a small model needs.
   tools for them beside `prospero.exe` (as in w64devkit's `bin`),
   `ls.exe` on PATH, or Git for Windows, and `/` and `~` then mean what they mean
   to those tools. It is never auto's choice, and a build without it
-  says so. Its Terminal tabs open auto's shell.
+  says so. Its Terminal tabs and Run blocks run it too on Linux and
+  macOS, interactive; on Windows they open auto's shell.
 - **`[shell NAME]`**: a shell you name, for `[tools] shell`, `shells`
   and the shell picker. `program` is a path, a name on PATH, or `sh`,
   `powershell`, `cmd` or `builtin`, and defaults to NAME. `login = true` starts
@@ -327,6 +329,20 @@ and are asked to test their work, which a small model needs.
   missing, rather than asking to install them. The branch on the
   session bar needs no git. A remote host's engine uses its own
   configuration's.
+- **`[command NAME]`**: a program the agent runs as a tool of its own,
+  named NAME, with no shell. `usage` is a form in a man page's synopsis
+  notation, and `usage.NAME` another, which the agent's words must
+  match; paths tagged `<x:read>` or `<x:write>` go through the guard,
+  and `{words}` are passed but never shown, to harden a program that
+  reads its own config. `program` defaults to NAME, and one in a
+  directory the agent may write to is refused. Only your own file's
+  count; a role's tools list names them as it names tools. It is not a
+  sandbox: a program does as it likes with what it is given. A
+  command's page in Settings shows whether sessions are offered it and
+  why not:
+
+      [command rg]
+      usage = rg {--no-config} [-in] [-g <glob>]... [--] <pattern> [<path:read>...]
 - **[`[plan] prompt`](settings:plan#prompt)** and
   **[`[plan] prompt_file`](settings:plan#prompt_file)**: instructions
   of your own for Plan mode, added to what the agent is told as it

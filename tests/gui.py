@@ -2445,6 +2445,26 @@ def main():
             before += (f"\n# Open in editor's editor, a test script, and Files' "
                        f"Open in editor's command\n[ui]\neditor = sh {shword(editor)}\n"
                        f"editor_line = sh {shword(editor)} +{{line}} {{file}}\n")
+        # Command tools (Run a long command tool, ...), and a file
+        # outside the workspace for one to ask to read. On Windows
+        # w64devkit's busybox.exe by its full path, its applet a hidden
+        # word: commands run only a .exe or .com
+        if os.name != "nt" and not isinstance(host, Remote):
+            before += ("\n# Command tools, run with no shell\n"
+                       "[command nap]\nprogram = sleep\nusage = nap <secs:int>\n"
+                       "\n[command lister]\nprogram = ls\n"
+                       "usage = lister [-l] [<path:read>...]\n")
+        else:
+            if isinstance(host, Remote):
+                bb = host.h.sh('cd "$HOME/w64devkit/bin" && pwd -W').strip() + "/busybox.exe"
+            else:
+                bb = (shutil.which("busybox") or "busybox.exe").replace("\\", "/")
+            before += ("\n# Command tools, run with no shell\n"
+                       f"[command nap]\nprogram = {bb}\nusage = nap {{sleep}} <secs:int>\n"
+                       f"\n[command lister]\nprogram = {bb}\n"
+                       "usage = lister {ls} [-l] [<path:read>...]\n")
+        host.mkdir(host.path("gui-cmdread"))
+        host.write(host.path("gui-cmdread", "listed.txt"), "listed\n")
         # A directory for the ask allowed always
         host.mkdir(host.path("gui-always"))
         host.mkdir(host.path("gui-perms"))  # and one the Permissions pane grants
@@ -2733,8 +2753,8 @@ def main():
         if "[ui]\ntheme = light\n" not in after:
             problems.append("the theme was not saved as light under [ui]")
         # The edits, in order: the long value, the theme, notify, the roots, the
-        # deleted endpoint with its comment, the new model, theme, remote and
-        # endpoints
+        # deleted endpoint with its comment, the new model, theme, command,
+        # remote and endpoints
         want = before.replace(f"prompt = {LONG_PROMPT}\n", f"prompt = {LONG_PROMPT}! Left by Tab, then.\n")
         want = want.replace("temp = ask\n", "temp = ask\nroots = ~/a; ~/b\n")
         want = want.replace(SETTINGS_GONE + "\n", "")
@@ -2742,6 +2762,7 @@ def main():
                  "\n[theme gruvbox]\npanel =\n"
                  "\n[model fresh]\nreasoning = reasoning_content\n"
                  "\n[theme mine]\nbase = dark\n"
+                 "\n[command rg]\nprogram = rg\n"
                  "\n[remote box]\nssh = me@box.example\npath = ~/bin/prospero\n"
                  "\n[endpoint gpt]\nkind = anthropic\nurl = http://gpt.example/v1\n"
                  "\n[endpoint oa]\nkind = copilot\n"
@@ -2752,7 +2773,7 @@ def main():
             problems.append("the configuration is not the edits alone:\n" + "\n".join(diff))
         else:
             print("configuration: the long value, the theme and a color of one cleared, notify, "
-                  "the roots, a section deleted and five added, nothing else")
+                  "the roots, a section deleted and six added, nothing else")
         if host.read(host.path("team.ini")) != "# Shared\n[model shared]\ntemperature = 0.1\n":
             problems.append("the included file changed")
         if args.shots and not args.host:

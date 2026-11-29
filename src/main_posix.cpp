@@ -4842,9 +4842,17 @@ static void ttyprobe(char **argv)
             probeput(&o, "busy done");
             probeflush(&o);
         } else if (c.head=="nohup" && n.ok) {
+            // SIGHUP blocked across the fork: a Close right after its pid
+            // is printed would otherwise reach the child, in the group in
+            // front, before it ignores the signal (it has hup's handler)
+            sigset_t hup, old;
+            sigemptyset(&hup);
+            sigaddset(&hup, SIGHUP);
+            sigprocmask(SIG_BLOCK, &hup, &old);
             pid_t pid = fork();
             if (!pid) {
-                signal(SIGHUP, SIG_IGN);
+                signal(SIGHUP, SIG_IGN);  // discards one pending
+                sigprocmask(SIG_SETMASK, &old, 0);
                 i32 null = open("/dev/null", O_RDWR);
                 dup2(null, 0);
                 dup2(null, 1);
@@ -4852,6 +4860,7 @@ static void ttyprobe(char **argv)
                 probenap(n.val*1000);
                 _exit(0);
             }
+            sigprocmask(SIG_SETMASK, &old, 0);
             probeput(&o, "nohup ");
             probeint(&o, pid);
             probeflush(&o);
@@ -5042,21 +5051,36 @@ struct BashRun {
     Str        cwd;
     Slice<Str> delta;  // the run's own export changes (ub_exit.delta)
     b32        known;  // delta was reported
+    BashGuard *guard;  // --guard: what the script names is held to it
+    Os        *os;
+    Arena      scratch;  // the access hook's, carved apart from perm
 };
 
-static_assert(UB_VERSION >= 0x000700, "ub_exit.delta, linger, UB_SYSROOT");
+static_assert(UB_VERSION >= 0x000900, "ub_exit.delta, linger, UB_SYSROOT, UB_TERMINAL, job control");
 
 static ub_os *bashos;
+static b32    bashterm;  // --term: the run has the terminal (UB_TERMINAL)
 
 // What the forwarder waits for: as ubhost's, every signal but those a
 // fault of the host's own raises (sent with kill, they kill it), and
-// SIGPIPE and SIGXFSZ, which the run raises on its own thread.
+// SIGPIPE and SIGXFSZ, which the run raises on its own thread. On a
+// terminal, Linux's real-time signals too, as bash would get them.
+// SIGCHLD too, blocked everywhere: a forwarded one only wakes the run,
+// which on Linux then sees a foreground program's stop at once, where
+// it would otherwise look every 16 ms.
 static void bashwaitset(sigset_t *set)
 {
     sigemptyset(set);
+    #if __linux__
+    if (bashterm) {
+        for (i32 sig = SIGRTMIN; sig <= SIGRTMAX; sig++) {
+            sigaddset(set, sig);
+        }
+    }
+    #endif
     for (i32 sig = 1; sig < 32; sig++) {
         switch (sig) {
-        case SIGKILL: case SIGSTOP: case SIGCHLD:
+        case SIGKILL: case SIGSTOP:
             continue;
         #if !__linux__
         case SIGILL: case SIGTRAP: case SIGBUS: case SIGFPE: case SIGSEGV:
@@ -5075,7 +5099,10 @@ static void *bashforward(void *)
     for (;;) {
         i32 sig;
         if (sigwait(&set, &sig)) continue;
-        b32 group = sig==SIGTERM || sig==SIGINT || sig==SIGHUP;
+        // On a terminal every signal goes plainly, and at once: the
+        // kernel sent the terminal's ^C to the programs already, and a
+        // program dead of one waits (up to 250 ms) for this copy
+        b32 group = !bashterm && (sig==SIGTERM || sig==SIGINT || sig==SIGHUP);
         ub_signal(bashos, sig | (group ? UB_GROUP : 0));
     }
     return 0;
@@ -5116,6 +5143,28 @@ static void bashonexit(void *user, ub_exit const *e)
 }
 
 // A whole small file, or empty.
+// The access hook: each file the script names, held to the session's
+// guard (bashguard.cpp). The reason is copied as the hook returns.
+static int bashonaccess(void *user, ub_access const *acc, char const **reason)
+{
+    static char why[256];
+    BashRun *run   = (BashRun *)user;
+    b32      write = acc->op==UB_OPEN &&
+                     (acc->flags & (UB_WRITE|UB_CREATE|UB_TRUNC|UB_APPEND));
+    i32      op    = write ? BASHG_WRITE : acc->op==UB_TEMPFILE ? BASHG_TEMP : BASHG_READ;
+    Str      path  = bashcstr(acc->path);
+    i32      r     = bashguardcheck(run->os, run->scratch, run->guard, op, path);
+    if (r == BASHG_ALLOW) {
+        return 0;
+    }
+    Str text = bashguardwhy(r);
+    iz  n    = text.len<(iz)sizeof(why)-1 ? text.len : (iz)sizeof(why)-1;
+    __builtin_memcpy(why, text.data, (size_t)n);
+    why[n]  = 0;
+    *reason = why;
+    return -UB_EACCES;
+}
+
 static Str bashslurp(Arena *a, Str path)
 {
     i32 fd = open(cstr(a, path), O_RDONLY|O_CLOEXEC);
@@ -5162,6 +5211,9 @@ static Str bashslurp(Arena *a, Str path)
     _exit(status & 255);
 }
 
+// A handler that never runs: the signal stays blocked in every thread
+static void bashnever(int) {}
+
 [[noreturn]] static void bashhost(i32 argc, char **argv)
 {
     Os      os  = {};
@@ -5178,8 +5230,24 @@ static Str bashslurp(Arena *a, Str path)
     }
     BashArgs ba = bashargs(args, argc, 1);
     if (!ba.ok) {
-        writeall(2, "prospero: --bash: an option needs a value\n");
+        writeall(2, "prospero: --bash: ");
+        writeall(2, ba.err);
+        writeall(2, "\n");
         _exit(2);
+    }
+
+    // --term: a Terminal tab's shell, under --reap-tty, which made this
+    // process its terminal's session leader with its group in front.
+    // The library checks this too, but an early refusal says why.
+    bashterm = ba.term;
+    if (bashterm) {
+        pid_t self = getpid();
+        if (!isatty(0) || !isatty(2) || getsid(0)!=self ||
+            tcgetsid(2)!=self || tcgetpgrp(2)!=getpgrp()) {
+            writeall(2, "prospero: --bash --term: needs a terminal whose "
+                        "session it leads\n");
+            _exit(2);
+        }
     }
 
     // Dispositions as a host bash would get them: SIGCHLD the default,
@@ -5197,6 +5265,17 @@ static Str bashslurp(Arena *a, Str path)
     #if __APPLE__
     signal(SIGPIPE, SIG_IGN);
     signal(SIGXFSZ, SIG_IGN);
+    // XNU discards a signal whose default is to ignore it, blocked or
+    // not, unless it has a handler: so a resize would never reach the
+    // forwarder. Programs still start with these at their default.
+    // SIGCHLD's has no SA_NOCLDSTOP, which would hide stops from the
+    // run (the run's kqueue sees SIGCHLD anyway: one path for both).
+    signal(SIGCHLD, bashnever);
+    if (bashterm) {
+        signal(SIGWINCH, bashnever);
+        signal(SIGURG,   bashnever);
+        signal(SIGIO,    bashnever);
+    }
     #endif
 
     // Room for the run's descriptors (ub_config.fds), which programs
@@ -5220,6 +5299,16 @@ static Str bashslurp(Arena *a, Str path)
     for (char **e = environ; *e; e++) {
         env = push(&a, env, bashcstr(*e));
     }
+    // The guard, without which an agent's run must not start
+    BashGuard guard = {};
+    if (ba.guard.len) {
+        guard = bashguarddecode(&a, bashslurp(&a, ba.guard));
+        if (!guard.ok) {
+            writeall(2, "prospero: --bash: bad guard file\n");
+            _exit(2);
+        }
+    }
+
     BashState carry = {};
     if (ba.carry.len) {
         carry = bashstatedecode(&a, bashslurp(&a, ba.carry));
@@ -5252,8 +5341,19 @@ static Str bashslurp(Arena *a, Str path)
     ub_config cfg = {};
     cfg.user = &run;
     cfg.fds    = 256;
-    cfg.exit   = bashonexit;
+    cfg.exit   = bashterm ? 0 : bashonexit;  // a tab carries no state
+    if (guard.ok) {
+        run.guard   = &guard;
+        run.os      = &os;
+        run.scratch = carve(&a, (iz)1<<20);
+        cfg.access  = bashonaccess;
+    }
     cfg.linger = 1000;  // TERM, then this long, below the 2 s stop_grace
+    // In a tab the run's programs outlive it as bash's would: a Close
+    // hangs up the host and its jobs, and disowned or nohup'd jobs live
+    // on, but for those that ran in its group (background pipelines,
+    // `( )&`, coprocs), which die with it
+    cfg.flags  = bashterm ? UB_TERMINAL : 0;
 
     ub_cmd cmd = {};
     cmd.argc   = nargs;
