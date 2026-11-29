@@ -164,12 +164,13 @@
 // null value removes the key, or writes it empty, the default, over an
 // include that alone sets it, the reply's over naming the include's
 // FILE:LINE. The reply's line is where the key now is in the user's
-// file (0 after a removal). A value invalid for its type,
-// or a plaintext secret, is refused before anything is written, and an
-// edit whose value is not the one in effect afterward fails, saying
-// which file decides. Both replies carry the diagnostics of the
-// configuration as now loaded. A template.NAME value in quotes, as
-// "25", is written quoted, a string whatever it says; any other is
+// file (0 after a removal). A value invalid for its type is refused
+// before anything is written, while a plaintext secret is kept in a
+// file of its own, readable only by the user, with file:PATH written in
+// its place; an edit whose value is not the one in effect afterward
+// fails, saying which file decides. Both replies carry the diagnostics
+// of the configuration as now loaded. A template.NAME value in quotes,
+// as "25", is written quoted, a string whatever it says; any other is
 // written bare (unless it needs quotes).
 //
 // With delete (true, or a nonzero number), config.set deletes the whole
@@ -317,8 +318,10 @@ static CfgKey cfgschema[] = {
      "copilot, under URL with no /v1 added"},
     {"endpoint", "key", CFG_SECRET, "", {}, {}, "endpoint",
      "API key sent as a bearer token, or as x-api-key for kind anthropic, "
-     "as env:NAME, or file:PATH to read it from a file; kinds chatgpt, "
-     "copilot and claude sign in instead"},
+     "as env:NAME, or file:PATH to read it from a file; a key pasted here "
+     "is kept in a file of its own, readable only by you, in secrets/ "
+     "beside the configuration; kinds chatgpt, copilot and claude sign in "
+     "instead"},
     {"endpoint", "client_id", CFG_STRING, "", {}, {}, "endpoint",
      "Signing in, for kinds chatgpt, copilot and claude: the OAuth client "
      "to sign in as, by default the Codex CLI's for chatgpt, Prospero's "
@@ -2326,6 +2329,55 @@ static Str cfgreadsecret(Os *os, Arena *perm, Str path)
 {
     Read r = os_read(os, perm, path, 64<<10);
     return r.err==READ_OK ? trim(r.data) : Str{};
+}
+
+// Where a secret typed in, not a reference, goes: a file of its own,
+// readable only by the user, in a secrets folder beside the user's own
+// file (or, when that is named by a relative path, under the state
+// directory), so that the configuration itself keeps only file:PATH and
+// can still be shared. Returns the reference to write, or null with why.
+static Str cfgsecretstore(Config *c, Arena *perm, Str kind, Str name, Str key,
+                          Str value, Str *why)
+{
+    Str dir = {};
+    if (iniroot(c->path)) {
+        dir = parentdir(c->path);
+    } else if (c->cache.len) {
+        dir = parentdir(c->cache);  // the state directory
+    }
+    if (!dir.len) {
+        *why = "a secret needs a file to go in: name the configuration by an "
+               "absolute path, or set a state directory";
+        return {};
+    }
+    dir = join(perm, dir, "secrets");
+    Buf b(perm, 40 + kind.len + name.len + key.len);
+    for (i32 part = 0; part < 3; part++) {
+        Str s = part==0 ? kind : part==1 ? name : key;
+        if (part) {
+            putbyte(&b, '-');
+        }
+        for (iz i = 0; i < s.len; i++) {
+            u8  ch    = s[i];
+            b32 plain = (ch>='a' && ch<='z') || (ch>='A' && ch<='Z') ||
+                        (ch>='0' && ch<='9') || ch=='-' || ch=='_' || ch=='.';
+            putbyte(&b, plain ? ch : (u8)'-');
+        }
+    }
+    print(&b, ".key");
+    Str file = finish(&b);
+    Str path = join(perm, dir, file);
+    Str data = concat(perm, value, "\n");  // read back trimmed
+    // The platform's scratch is this arena's copy taken at each call,
+    // after every allocation above, which it would otherwise overwrite
+    if (!os_mkdirs(c->os, *perm, dir)) {
+        *why = concat(perm, "cannot make ", dir);
+        return {};
+    } else if (!os_writemode(c->os, *perm, path, data, 0600)) {
+        *why = concat(perm, "cannot write ", path);
+        return {};
+    }
+    return concat(perm, "file:", path);
 }
 
 static Str cfgsecret(Config *c, Arena *perm, Str kind, Str name, Str key)
@@ -4341,8 +4393,10 @@ static IniLine *cfgheader(Ini *ini, IniSection *s, IniFile *f, IniFile **in)
 
 // Set a key in the user's file, or remove it given a null value, then
 // replace the file atomically and reload. Kind and name "" are the top
-// level. Unknown keys, values bad for their type, and plaintext secrets
-// are refused. A top-level key that an include after it overrides is
+// level. Unknown keys and values bad for their type are refused. A
+// plaintext secret is written to a file of its own, readable only by
+// the user, and the key keeps file:PATH (cfgsecretstore). A top-level
+// key that an include after it overrides is
 // moved below the includes, so that it wins. A removal of a key only an
 // include sets writes it empty in the user's file instead, which means
 // the default and overrides the include's (#63): Settings edits only
@@ -4394,13 +4448,20 @@ static CfgSet cfgset(Config *c, Arena *perm, Str kind, Str name, Str key,
             return r;
         }
     }
-    if (value.data && s->type==CFG_SECRET && trim(value).len &&
-               !startswith(trim(value), "env:") && !startswith(trim(value), "file:")) {
-        r.err = "a secret must be a reference such as env:NAME or file:PATH";
-        return r;
-    } else if (!c->path.len) {
+    if (!c->path.len) {
         r.err = "no configuration file location";
         return r;
+    } else if (value.data && s->type==CFG_SECRET && trim(value).len &&
+               !startswith(trim(value), "env:") && !startswith(trim(value), "file:")) {
+        // A secret typed in, not a reference: it goes to a file of its
+        // own, readable only by the user, and the setting keeps the
+        // reference, so that this file can still be shared
+        Str why = {};
+        value = cfgsecretstore(c, perm, kind, name, key, trim(value), &why);
+        if (!value.len) {
+            r.err = why;
+            return r;
+        }
     }
 
     cfgreread(c, *perm);

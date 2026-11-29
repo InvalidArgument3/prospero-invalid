@@ -724,8 +724,6 @@ static void testcfgset(Test *t)
         {"endpoint", "local", "colour", "x", "unknown key"},
         {"endpoint", "local", "idle_timeout", "soon",
          "expected seconds above 0, such as 90, 15m or 1h30m, so the default applies"},
-        {"endpoint", "local", "key", "sk-x",
-         "a secret must be a reference such as env:NAME or file:PATH"},
         {"endpoint", "local", "key", "file:rel/k", "expected file:PATH, with "
          "PATH absolute or under ~"},
         {"endpoint", "local", "key", "env:", "expected env:NAME, with NAME "
@@ -746,6 +744,22 @@ static void testcfgset(Test *t)
         expect(t, concat(&a, "refuse.ok ", bad[i].key), istr(&a, r.ok), "0");
     }
     expect(t, "refuse.file", cfgfile(v.os, "/c/prospero.ini"), before);
+
+    // A secret typed in, not a reference, goes to a file of its own
+    // beside the configuration, which keeps the reference to it
+    {
+        Arena  tmp = v.scratch;
+        CfgSet r   = cfgset(c, &tmp, "endpoint", "local", "key", "sk-typed");
+        expect(t, "secret.ok", istr(&a, r.ok), "1");
+        expect(t, "secret.err", r.err, "");
+        expect(t, "secret.file", cfgfile(v.os, "/c/secrets/endpoint-local-key.key"),
+               "sk-typed\n");
+        expect(t, "secret.ref", cfgget(c, "endpoint", "local", "key", 0),
+               "file:/c/secrets/endpoint-local-key.key");
+        expect(t, "secret.value", cfgsecret(c, &a, "endpoint", "local", "key"),
+               "sk-typed");
+        expect(t, "secret.diags", inidiags(&a, c->ini), "");
+    }
 
     // Setting what is already there writes nothing, but reloads
     i64 rev = c->rev;

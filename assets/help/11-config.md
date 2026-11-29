@@ -222,10 +222,12 @@ and are asked to test their work, which a small model needs.
 
 ## Settings worth knowing
 
-- **API keys** never go in the file: `key = env:NAME` reads one from
-  the environment variable NAME, and `key = file:PATH` from a file
-  holding just the key (PATH absolute or under `~`). A file suits an
-  engine whose environment you cannot set, such as one on a remote
+- **API keys** never go in the file: a key pasted into Settings goes
+  to a file of its own, readable only by you, in `secrets/` beside the
+  configuration, which keeps `key = file:PATH`. `key = env:NAME` reads
+  one from the environment variable NAME, and `key = file:PATH` from a
+  file holding just the key (PATH absolute or under `~`). A file suits
+  an engine whose environment you cannot set, such as one on a remote
   host or in WSL, where the host's own configuration names a file
   there. Keep it private (`chmod 600`).
 - **`[model] price`**: the model's price for the cost in Info, in

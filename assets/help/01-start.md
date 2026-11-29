@@ -49,9 +49,11 @@ llama.cpp server on this machine as an example.
    usually `~/.config/prospero/prospero.ini` (see
    [Configuration](help:config)).
 2. Under Endpoints, use Add endpoint... for your server, and set its
-   url. An API key is never written in the file: set `key` to
-   `env:NAME`, and Prospero reads it from the environment variable
-   NAME, or to `file:PATH`, a file holding the key.
+   url. An API key is never written in the file: paste it into `key`,
+   and Prospero keeps it in a file of its own, readable only by you, in
+   `secrets/` beside the configuration, with `key = file:PATH` written
+   in its place. `key = env:NAME` reads one from an environment
+   variable instead, and `file:PATH` from a file you keep.
 3. Optionally, on the Defaults page, set `model` to the endpoint's
    name and the model's, as `ENDPOINT/MODEL`, such as
    `local/qwen3-coder`. Without it, a new session gets the first

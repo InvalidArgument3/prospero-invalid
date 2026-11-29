@@ -37,7 +37,9 @@ the Permissions pane; once written, the configuration is read again at
 once, the agent is told of any problem in what it wrote, and the
 window takes up the change.
 
-API keys never go in the file: `key = env:NAME` reads one from the
+API keys never go in the file: a key pasted into Settings goes to a
+file of its own, readable only by you, in `secrets/` beside this file,
+which keeps `key = file:PATH`. `key = env:NAME` reads one from the
 environment when it is needed, and `key = file:PATH` from a file
 holding just the key, for an engine whose environment you cannot set,
 such as one on a remote host or in WSL (its own configuration names a
