@@ -20349,19 +20349,26 @@ static void updrelaunch(Gui *g, Arena a)
     }
     Str exe = Str{(u8 *)upd.relaunch, (iz)strnlen(upd.relaunch, sizeof(upd.relaunch))};
     Slice<Str> av = {};
+    Str        cmd = {};
 #if defined(_WIN32)
-    av = push(&a, av, Str("cmd.exe"));
-    Str cmd = concat(&a, "cmd.exe /c ping -n 2 127.0.0.1 >nul & start \"\" \"",
-                     concat(&a, exe, "\""));
-    os_launch(g->os, a, av, userhome(g->os, &a), guienv(g, &a), cmd, 0);
+    av  = push(&a, av, Str("cmd.exe"));
+    cmd = concat(&a, "cmd.exe /c ping -n 2 127.0.0.1 >nul & start \"\" \"",
+                 concat(&a, exe, "\""));
 #else
     av = push(&a, av, Str("/bin/sh"));
     av = push(&a, av, Str("-c"));
     av = push(&a, av, Str("sleep 1; exec \"$1\""));
     av = push(&a, av, Str("_"));
     av = push(&a, av, exe);
-    os_launch(g->os, a, av, userhome(g->os, &a), guienv(g, &a), {}, 0);
 #endif
+    // The home directory and the environment are allocated above, from
+    // this same arena: the launch's own scratch is the copy taken here,
+    // after them, or its allocations would overwrite the very strings
+    // it is given, and the child would fail its chdir to the home
+    // directory
+    Str        cwd = userhome(g->os, &a);
+    Slice<Str> env = guienv(g, &a);
+    os_launch(g->os, a, av, cwd, env, cmd, 0);
 }
 
 static void updtick(Gui *g, Arena *a)
@@ -20393,7 +20400,10 @@ static void updtick(Gui *g, Arena *a)
             }
         }
     } else if (upd.st == APPUPD_DOWNLOADING) {
-        Stat st = os_stat(g->os, *a, updpath(g, a, UPD_NEW));
+        // The path is allocated first: the scratch is a copy of the same
+        // arena, taken after it
+        Str  newpath = updpath(g, a, UPD_NEW);
+        Stat st      = os_stat(g->os, *a, newpath);
         upd.got = st.type==STAT_FILE ? st.size : 0;
         if (!upd.total) {
             upd.total = updcontentlen(g, a, updpath(g, a, "download.hdr"));
