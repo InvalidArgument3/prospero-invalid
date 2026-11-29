@@ -946,6 +946,7 @@ struct GitAsk {
     Str        errpath;  // for git's standard error
     Slice<Str> env;
     Str        worktree; // a probe's, as JSON, for its reply
+    Str        panel;    // a git panel request, as JSON
     b32        done;     // answered in this batch
 };
 
@@ -962,6 +963,7 @@ static GitAsk gitparseask(Arena *a, Str record)
     q.home    = jsonstr(jsonget(d.root, "home"));
     q.errpath = jsonstr(jsonget(d.root, "errpath"));
     q.worktree = jsonget(d.root, "worktree")->raw;
+    q.panel    = jsonget(d.root, "panel")->raw;
     for (Json *e = jsonget(d.root, "env")->child; e; e = e->next) {
         q.env = push(a, q.env, jsonstr(e));
     }
@@ -1016,6 +1018,643 @@ static Str gitstatus(GitWork *w, Arena *a, Arena scratch, GitAsk *q, Str root,
     return gitstatusjson(a, scratch, &st, ms, budget);
 }
 
+// Git panel worker operations (SourceGit-inspired panel)
+
+enum : i64 {
+    GIT_PANELBUDGET = 50 << 10,   // max JSON reply payload for panel
+    GIT_DIFFBUDGET  = 44 << 10,   // max diff text bytes in a reply
+    GIT_ACTWAIT     = 60 * SEC,   // longest mutating/network git action
+};
+
+static GitRun gitpanelrun(GitWork *w, Arena *a, Arena scratch, GitAsk *q,
+                          Str root, Str prog, Slice<Str> args,
+                          b32 readonly, i64 wait, b32 gently = 0)
+{
+    Slice<Str> argv = {};
+    argv = push(a, argv, prog);
+    if (readonly) {
+        argv = push(a, argv, Str("--no-optional-locks"));
+        argv = push(a, argv, Str("-c"));
+        argv = push(a, argv, Str("core.fsmonitor=false"));
+    }
+    for (iz i = 0; i < args.len; i++) {
+        argv = push(a, argv, args[i]);
+    }
+    return gitrun(w, a, scratch, argv, root, q->env, q->errpath, wait, gently);
+}
+
+static Str gitpanelerr(Arena *a, Str op, Str err)
+{
+    Buf     b(a, 128 + err.len);
+    JsonOut o = {&b};
+    putobject(&o);
+    putintkey(&o, "ok", 0);
+    putstrkey(&o, "op", op);
+    putstrkey(&o, "err", err);
+    putend(&o);
+    return finish(&b);
+}
+
+// Split s on NUL bytes, returning next field and advancing *rest.
+static Str gitnulnext(Str *rest)
+{
+    if (!rest->len) {
+        return {};
+    }
+    iz n = 0;
+    for (; n<rest->len && (*rest)[n]!=0; n++) {}
+    Str out = takehead(*rest, n);
+    *rest = n<rest->len ? cuthead(*rest, n+1) : Str{};
+    return out;
+}
+
+// Split s on '\n' (stripping '\r'), returning next line and advancing *rest.
+static Str gitlinenext(Str *rest)
+{
+    if (!rest->len) {
+        return {};
+    }
+    iz n = 0;
+    for (; n<rest->len && (*rest)[n]!='\n'; n++) {}
+    Str out = takehead(*rest, n);
+    if (out.len && out[out.len-1]=='\r') {
+        out.len--;
+    }
+    *rest = n<rest->len ? cuthead(*rest, n+1) : Str{};
+    return out;
+}
+
+static Str gitpaneloverview(GitWork *w, Arena *a, Arena scratch, GitAsk *q,
+                            Str root, Str prog, Json *req)
+{
+    i64 start  = os_ticks(w->os);
+    b32 all    = jsonflag(jsonget(req, "all"), 1);
+    Str filter = trim(jsonstr(jsonget(req, "filter")));
+
+    // 1. Status (staged & unstaged files, branch, upstream, ahead/behind)
+    Slice<Str> stargs = {};
+    stargs = push(a, stargs, Str("status"));
+    stargs = push(a, stargs, Str("--porcelain=v2"));
+    stargs = push(a, stargs, Str("--branch"));
+    stargs = push(a, stargs, Str("-z"));
+    GitRun sr = gitpanelrun(w, a, scratch, q, root, prog, stargs, 1, GIT_STATUSWAIT);
+    if (sr.quit) {
+        return {};
+    }
+    Str err = giterror(a, &sr, prog, "status", GIT_STATUSWAIT);
+    if (err.len) {
+        return gitpanelerr(a, "overview", err);
+    }
+    GitStatus st = gitparsestatus(a, sr.out);
+
+    // 2. Branches and tags via for-each-ref
+    Slice<Str> rfargs = {};
+    rfargs = push(a, rfargs, Str("for-each-ref"));
+    rfargs = push(a, rfargs, Str("--sort=-HEAD"));
+    rfargs = push(a, rfargs, Str("--sort=-committerdate"));
+    rfargs = push(a, rfargs, Str("--format=%(refname)%00%(objectname:short=8)%00%(HEAD)%00%(upstream:short)%00%(upstream:track,nobracket)"));
+    rfargs = push(a, rfargs, Str("refs/heads"));
+    rfargs = push(a, rfargs, Str("refs/remotes"));
+    rfargs = push(a, rfargs, Str("refs/tags"));
+    GitRun rr = gitpanelrun(w, a, scratch, q, root, prog, rfargs, 1, GIT_STATUSWAIT);
+    if (rr.quit) {
+        return {};
+    }
+
+    // 3. Stashes
+    Slice<Str> shargs = {};
+    shargs = push(a, shargs, Str("stash"));
+    shargs = push(a, shargs, Str("list"));
+    shargs = push(a, shargs, Str("--format=%gd%x00%gs%x00%ct"));
+    GitRun shr = gitpanelrun(w, a, scratch, q, root, prog, shargs, 1, GIT_DIFFWAIT);
+    if (shr.quit) {
+        return {};
+    }
+
+    // 4. Commit log
+    Slice<Str> lgargs = {};
+    lgargs = push(a, lgargs, Str("log"));
+    lgargs = push(a, lgargs, Str("-n"));
+    lgargs = push(a, lgargs, Str("100"));
+    lgargs = push(a, lgargs, Str("--topo-order"));
+    if (all) {
+        lgargs = push(a, lgargs, Str("--all"));
+    }
+    if (filter.len) {
+        lgargs = push(a, lgargs, Str("-i"));
+        lgargs = push(a, lgargs, concat(a, Str("--grep="), filter));
+    }
+    lgargs = push(a, lgargs, Str("--format=%H%x00%P%x00%an%x00%at%x00%D%x00%s%x01"));
+    GitRun lr = gitpanelrun(w, a, scratch, q, root, prog, lgargs, 1, GIT_STATUSWAIT);
+    if (lr.quit) {
+        return {};
+    }
+
+    Buf     b(a, 16 << 10);
+    JsonOut o = {&b};
+    putobject(&o);
+    putintkey(&o, "ok", 1);
+    putstrkey(&o, "op", "overview");
+    if (st.branch.len)   putstrkey(&o, "branch", st.branch);
+    if (st.detached)     putintkey(&o, "detached", 1);
+    if (st.unborn)       putintkey(&o, "unborn", 1);
+    if (st.upstream.len) putstrkey(&o, "upstream", st.upstream);
+    if (st.ab) {
+        putintkey(&o, "ahead", st.ahead);
+        putintkey(&o, "behind", st.behind);
+    }
+
+    // Files
+    putkey(&o, "files");
+    putarray(&o);
+    for (iz i = 0; i < st.files.len && b.len < GIT_PANELBUDGET-8192; i++) {
+        GitFile *f = &st.files[i];
+        u8 xy[2] = {f->x, f->y};
+        putobject(&o);
+        putstrkey(&o, "xy", {xy, 2});
+        putstrkey(&o, "path", f->path);
+        if (f->orig.len) putstrkey(&o, "orig", f->orig);
+        putend(&o);
+    }
+    putend(&o);
+
+    // Branches & tags
+    putkey(&o, "branches");
+    putarray(&o);
+    Buf tagsb(a, 1024);
+    JsonOut tagso = {&tagsb};
+    putarray(&tagso);
+    Str refrest = rr.out;
+    while (refrest.len && b.len < GIT_PANELBUDGET-6144) {
+        Str line = gitlinenext(&refrest);
+        if (!line.len) continue;
+        Str refname = gitnulnext(&line);
+        Str oid     = gitnulnext(&line);
+        Str headmk  = gitnulnext(&line);
+        Str up      = gitnulnext(&line);
+        Str track   = gitnulnext(&line);
+        if (startswith(refname, "refs/tags/")) {
+            if (tagsb.len < 4096) {
+                putobject(&tagso);
+                putstrkey(&tagso, "name", cuthead(refname, 10));
+                putstrkey(&tagso, "oid", oid);
+                putend(&tagso);
+            }
+        } else if (startswith(refname, "refs/heads/") || startswith(refname, "refs/remotes/")) {
+            b32 isremote = startswith(refname, "refs/remotes/");
+            Str shortname = cuthead(refname, isremote ? 13 : 11);
+            if (isremote && endswith(shortname, "/HEAD")) {
+                continue;
+            }
+            putobject(&o);
+            putstrkey(&o, "name", shortname);
+            putstrkey(&o, "oid", oid);
+            if (headmk == "*") putintkey(&o, "head", 1);
+            if (isremote)      putintkey(&o, "remote", 1);
+            if (up.len)        putstrkey(&o, "upstream", up);
+            if (track.len)     putstrkey(&o, "track", track);
+            putend(&o);
+        }
+    }
+    putend(&o);
+    putend(&tagso);
+    putkey(&o, "tags");
+    putraw(&o, finish(&tagsb));
+
+    // Stashes
+    putkey(&o, "stashes");
+    putarray(&o);
+    Str shrest = shr.out;
+    while (shrest.len && b.len < GIT_PANELBUDGET-4096) {
+        Str line = gitlinenext(&shrest);
+        if (!line.len) continue;
+        Str ref  = gitnulnext(&line);
+        Str msg  = gitnulnext(&line);
+        Str tm   = gitnulnext(&line);
+        putobject(&o);
+        putstrkey(&o, "ref", ref);
+        putstrkey(&o, "msg", msg);
+        putstrkey(&o, "time", tm);
+        putend(&o);
+    }
+    putend(&o);
+
+    // Commits
+    putkey(&o, "commits");
+    putarray(&o);
+    Str lgrest = lr.out;
+    while (lgrest.len && b.len < GIT_PANELBUDGET) {
+        iz recend = 0;
+        for (; recend<lgrest.len && lgrest[recend]!=0x01; recend++) {}
+        Str rec = takehead(lgrest, recend);
+        lgrest  = recend<lgrest.len ? cuthead(lgrest, recend+1) : Str{};
+        rec = trim(rec);
+        if (!rec.len) continue;
+        Str oid     = gitnulnext(&rec);
+        Str parents = gitnulnext(&rec);
+        Str author  = gitnulnext(&rec);
+        Str tm      = gitnulnext(&rec);
+        Str refs    = gitnulnext(&rec);
+        Str subj    = rec;
+        if (!oid.len) continue;
+        putobject(&o);
+        putstrkey(&o, "oid", oid);
+        if (parents.len) putstrkey(&o, "parents", parents);
+        putstrkey(&o, "author", author);
+        putstrkey(&o, "time", tm);
+        if (refs.len)    putstrkey(&o, "refs", refs);
+        putstrkey(&o, "subject", subj);
+        putend(&o);
+    }
+    putend(&o);
+
+    i64 ms = (os_ticks(w->os) - start) / MS;
+    putintkey(&o, "ms", ms);
+    putend(&o);
+    return finish(&b);
+}
+
+static Str gitpaneldiff(GitWork *w, Arena *a, Arena scratch, GitAsk *q,
+                        Str root, Str prog, Json *req)
+{
+    Str path      = jsonstr(jsonget(req, "path"));
+    Str oid       = jsonstr(jsonget(req, "oid"));
+    b32 staged    = jsonflag(jsonget(req, "staged"), 0);
+    b32 untracked = jsonflag(jsonget(req, "untracked"), 0);
+
+    Str diff = {};
+    b32 cut  = 0;
+    b32 bin  = 0;
+
+    if (untracked && path.len && !oid.len) {
+        Str full = gitjoin(&scratch, root, path);
+        Read rd  = os_read(w->os, &scratch, full, GIT_DIFFBUDGET + 1024);
+        if (rd.err) {
+            return gitpanelerr(a, "diff", concat(a, "cannot read ", path));
+        }
+        for (iz i = 0; i<rd.data.len && i<GIT_BINPEEK; i++) {
+            if (rd.data[i] == 0) {
+                bin = 1;
+                break;
+            }
+        }
+        if (!bin) {
+            Buf b(a, GIT_DIFFBUDGET + 512);
+            print(&b, "--- /dev/null\n+++ b/");
+            print(&b, path);
+            print(&b, "\n@@ -0,0 +1 @@\n");
+            Str rest = rd.data;
+            while (rest.len && b.len < GIT_DIFFBUDGET) {
+                Str line = gitlinenext(&rest);
+                putbyte(&b, '+');
+                print(&b, line);
+                putbyte(&b, '\n');
+            }
+            cut  = rest.len > 0;
+            diff = finish(&b);
+        }
+    } else {
+        Slice<Str> args = {};
+        if (oid.len) {
+            if (startswith(oid, "stash@{")) {
+                args = push(a, args, Str("stash"));
+                args = push(a, args, Str("show"));
+                args = push(a, args, Str("-p"));
+                args = push(a, args, Str("--no-color"));
+                args = push(a, args, oid);
+            } else {
+                args = push(a, args, Str("show"));
+                args = push(a, args, Str("--format="));
+                args = push(a, args, Str("-p"));
+                args = push(a, args, Str("--no-color"));
+                args = push(a, args, oid);
+            }
+        } else {
+            args = push(a, args, Str("diff"));
+            if (staged) {
+                args = push(a, args, Str("--cached"));
+            }
+            args = push(a, args, Str("--no-color"));
+        }
+        if (path.len) {
+            args = push(a, args, Str("--"));
+            args = push(a, args, path);
+        }
+        GitRun r = gitpanelrun(w, a, scratch, q, root, prog, args, 1, GIT_DIFFWAIT);
+        if (r.quit) {
+            return {};
+        }
+        Str err = giterror(a, &r, prog, "diff", GIT_DIFFWAIT);
+        if (err.len) {
+            return gitpanelerr(a, "diff", err);
+        }
+        if (r.out.len > GIT_DIFFBUDGET) {
+            diff = takehead(r.out, GIT_DIFFBUDGET);
+            cut  = 1;
+        } else {
+            diff = r.out;
+            cut  = r.cut;
+        }
+    }
+
+    Buf     b(a, 512 + diff.len);
+    JsonOut o = {&b};
+    putobject(&o);
+    putintkey(&o, "ok", 1);
+    putstrkey(&o, "op", "diff");
+    putstrkey(&o, "path", path);
+    putstrkey(&o, "oid", oid);
+    if (staged)    putintkey(&o, "staged", 1);
+    if (untracked) putintkey(&o, "untracked", 1);
+    if (bin)       putintkey(&o, "bin", 1);
+    if (cut)       putintkey(&o, "cut", 1);
+    putstrkey(&o, "diff", diff);
+    putend(&o);
+    return finish(&b);
+}
+
+static Str gitpaneldetail(GitWork *w, Arena *a, Arena scratch, GitAsk *q,
+                          Str root, Str prog, Json *req)
+{
+    Str oid = jsonstr(jsonget(req, "oid"));
+    if (!oid.len) {
+        return gitpanelerr(a, "commit_detail", "missing commit oid");
+    }
+    b32 isstash = startswith(oid, "stash@{");
+
+    Slice<Str> hargs = {};
+    hargs = push(a, hargs, Str("show"));
+    hargs = push(a, hargs, Str("--no-patch"));
+    hargs = push(a, hargs, Str("--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%B"));
+    hargs = push(a, hargs, oid);
+    GitRun hr = gitpanelrun(w, a, scratch, q, root, prog, hargs, 1, GIT_DIFFWAIT);
+    if (hr.quit) {
+        return {};
+    }
+    Str err = giterror(a, &hr, prog, "show", GIT_DIFFWAIT);
+    if (err.len) {
+        return gitpanelerr(a, "commit_detail", err);
+    }
+
+    Slice<Str> fargs = {};
+    if (isstash) {
+        fargs = push(a, fargs, Str("stash"));
+        fargs = push(a, fargs, Str("show"));
+        fargs = push(a, fargs, Str("--name-status"));
+        fargs = push(a, fargs, oid);
+    } else {
+        fargs = push(a, fargs, Str("diff-tree"));
+        fargs = push(a, fargs, Str("--no-commit-id"));
+        fargs = push(a, fargs, Str("--name-status"));
+        fargs = push(a, fargs, Str("-r"));
+        fargs = push(a, fargs, Str("-M"));
+        fargs = push(a, fargs, Str("--root"));
+        fargs = push(a, fargs, oid);
+    }
+    GitRun fr = gitpanelrun(w, a, scratch, q, root, prog, fargs, 1, GIT_DIFFWAIT);
+    if (fr.quit) {
+        return {};
+    }
+
+    Str rest    = hr.out;
+    Str fulloid = gitnulnext(&rest);
+    Str parents = gitnulnext(&rest);
+    Str author  = gitnulnext(&rest);
+    Str email   = gitnulnext(&rest);
+    Str tm      = gitnulnext(&rest);
+    Str body    = trim(rest);
+    if (body.len > 4096) {
+        body = takehead(body, 4096);
+    }
+
+    Buf     b(a, 4096);
+    JsonOut o = {&b};
+    putobject(&o);
+    putintkey(&o, "ok", 1);
+    putstrkey(&o, "op", "commit_detail");
+    putstrkey(&o, "oid", oid);
+    putstrkey(&o, "fulloid", fulloid);
+    putstrkey(&o, "parents", parents);
+    putstrkey(&o, "author", author);
+    putstrkey(&o, "email", email);
+    putstrkey(&o, "time", tm);
+    putstrkey(&o, "body", body);
+    putkey(&o, "files");
+    putarray(&o);
+    Str frest = fr.out;
+    while (frest.len && b.len < GIT_PANELBUDGET) {
+        Str line = gitlinenext(&frest);
+        if (!line.len) continue;
+        iz t1 = find(line, "\t");
+        if (t1 < 0) continue;
+        Str st   = takehead(line, t1);
+        Str tail = cuthead(line, t1+1);
+        iz  t2   = find(tail, "\t");
+        Str p1   = t2>=0 ? takehead(tail, t2) : tail;
+        Str p2   = t2>=0 ? cuthead(tail, t2+1) : Str{};
+        putobject(&o);
+        putstrkey(&o, "st", st);
+        putstrkey(&o, "path", p2.len ? p2 : p1);
+        if (p2.len) putstrkey(&o, "orig", p1);
+        putend(&o);
+    }
+    putend(&o);
+    putend(&o);
+    return finish(&b);
+}
+
+static Str gitpanelact(GitWork *w, Arena *a, Arena scratch, GitAsk *q,
+                       Str root, Str prog, Json *req)
+{
+    Str what = jsonstr(jsonget(req, "what"));
+    Str path = jsonstr(jsonget(req, "path"));
+    Str ref  = jsonstr(jsonget(req, "ref"));
+    Str msg  = jsonstr(jsonget(req, "msg"));
+    b32 flag = jsonflag(jsonget(req, "flag"), 0);
+
+    if (what=="discard" && flag && path.len) {
+        // Untracked file discard: remove from working tree
+        Str full = gitjoin(&scratch, root, path);
+        if (!os_remove(w->os, scratch, full)) {
+            return gitpanelerr(a, "act", concat(a, "cannot remove ", path));
+        }
+        Buf     b(a, 128);
+        JsonOut o = {&b};
+        putobject(&o);
+        putintkey(&o, "ok", 1);
+        putstrkey(&o, "op", "act");
+        putstrkey(&o, "what", what);
+        putend(&o);
+        return finish(&b);
+    }
+
+    Slice<Str> args = {};
+    if (what == "stage") {
+        args = push(a, args, Str("add"));
+        if (path.len) {
+            args = push(a, args, Str("--"));
+            args = push(a, args, path);
+        } else {
+            args = push(a, args, Str("-A"));
+        }
+    } else if (what == "unstage") {
+        if (flag && path.len) {
+            // Unborn repo: remove from index
+            args = push(a, args, Str("rm"));
+            args = push(a, args, Str("--cached"));
+            args = push(a, args, Str("-q"));
+            args = push(a, args, Str("--"));
+            args = push(a, args, path);
+        } else {
+            args = push(a, args, Str("reset"));
+            args = push(a, args, Str("-q"));
+            args = push(a, args, Str("HEAD"));
+            if (path.len) {
+                args = push(a, args, Str("--"));
+                args = push(a, args, path);
+            }
+        }
+    } else if (what == "discard") {
+        args = push(a, args, Str("checkout"));
+        args = push(a, args, Str("--"));
+        args = push(a, args, path);
+    } else if (what == "commit") {
+        args = push(a, args, Str("commit"));
+        if (flag) args = push(a, args, Str("--amend"));
+        args = push(a, args, Str("-m"));
+        args = push(a, args, msg);
+    } else if (what == "checkout") {
+        args = push(a, args, Str("checkout"));
+        if (flag && msg.len) {
+            args = push(a, args, Str("-b"));
+            args = push(a, args, msg);
+        }
+        args = push(a, args, ref);
+    } else if (what == "branch_create") {
+        args = push(a, args, Str("checkout"));
+        args = push(a, args, Str("-b"));
+        args = push(a, args, msg);
+        if (ref.len) args = push(a, args, ref);
+    } else if (what == "branch_delete") {
+        args = push(a, args, Str("branch"));
+        args = push(a, args, flag ? Str("-D") : Str("-d"));
+        args = push(a, args, ref);
+    } else if (what == "merge") {
+        args = push(a, args, Str("merge"));
+        args = push(a, args, ref);
+    } else if (what == "rebase") {
+        args = push(a, args, Str("rebase"));
+        args = push(a, args, ref);
+    } else if (what == "fetch") {
+        args = push(a, args, Str("fetch"));
+        args = push(a, args, Str("--all"));
+        args = push(a, args, Str("--prune"));
+    } else if (what == "pull") {
+        args = push(a, args, Str("pull"));
+    } else if (what == "push") {
+        args = push(a, args, Str("push"));
+    } else if (what == "stash_push") {
+        args = push(a, args, Str("stash"));
+        args = push(a, args, Str("push"));
+        args = push(a, args, Str("-u"));
+        if (msg.len) {
+            args = push(a, args, Str("-m"));
+            args = push(a, args, msg);
+        }
+    } else if (what == "stash_apply") {
+        args = push(a, args, Str("stash"));
+        args = push(a, args, Str("apply"));
+        if (ref.len) args = push(a, args, ref);
+    } else if (what == "stash_pop") {
+        args = push(a, args, Str("stash"));
+        args = push(a, args, Str("pop"));
+        if (ref.len) args = push(a, args, ref);
+    } else if (what == "stash_drop") {
+        args = push(a, args, Str("stash"));
+        args = push(a, args, Str("drop"));
+        if (ref.len) args = push(a, args, ref);
+    } else if (what == "tag_delete") {
+        args = push(a, args, Str("tag"));
+        args = push(a, args, Str("-d"));
+        args = push(a, args, ref);
+    } else {
+        return gitpanelerr(a, "act", concat(a, "unknown git action: ", what));
+    }
+
+    GitRun r = gitpanelrun(w, a, scratch, q, root, prog, args, 0, GIT_ACTWAIT, 1);
+    if (r.quit) {
+        return {};
+    }
+    Str err = giterror(a, &r, prog, what, GIT_ACTWAIT);
+    if (err.len) {
+        return gitpanelerr(a, "act", err);
+    }
+    Str out = trim(r.out);
+    if (out.len > 4096) {
+        out = takehead(out, 4096);
+    }
+    Buf     b(a, 256 + out.len);
+    JsonOut o = {&b};
+    putobject(&o);
+    putintkey(&o, "ok", 1);
+    putstrkey(&o, "op", "act");
+    putstrkey(&o, "what", what);
+    if (out.len) putstrkey(&o, "out", out);
+    putend(&o);
+    return finish(&b);
+}
+
+static Str gitpanelanswer(GitWork *w, Arena *a, Arena scratch, GitAsk *q)
+{
+    q->done = 1;
+    GitHead h    = githead(w->os, a, q->cwd, q->ceiling, HOST_WINDOWS);
+    Str     head = githeadjson(a, &h);
+    JsonDoc pd   = jsonparse(a, clone(a, q->panel));
+    Str     op   = jsonstr(jsonget(pd.root, "op"));
+    Str     panel = {};
+
+    if (!h.repo) {
+        panel = gitpanelerr(a, op, "not in a git repository");
+    } else {
+        Str     path = envpath(q->env, HOST_WINDOWS);
+        GitProg prog = gitprog(w->os, a, scratch, q->git, path, q->home,
+                               HOST_WINDOWS, GIT_MACOS);
+        if (!prog.path.len || prog.shim) {
+            panel = gitpanelerr(a, op, gitmissing(a, q->git, prog.shim));
+        } else if (op == "overview") {
+            panel = gitpaneloverview(w, a, scratch, q, h.root, prog.path, pd.root);
+        } else if (op == "diff") {
+            panel = gitpaneldiff(w, a, scratch, q, h.root, prog.path, pd.root);
+        } else if (op == "commit_detail") {
+            panel = gitpaneldetail(w, a, scratch, q, h.root, prog.path, pd.root);
+        } else if (op == "act") {
+            panel = gitpanelact(w, a, scratch, q, h.root, prog.path, pd.root);
+        } else {
+            panel = gitpanelerr(a, op, concat(a, "unknown panel op: ", op));
+        }
+        if (!panel.data) {
+            return {};
+        }
+    }
+
+    Buf     b(a, 256 + head.len + panel.len);
+    JsonOut o = {&b};
+    putobject(&o);
+    putkey(&o, "waiters");
+    putarray(&o);
+    putarray(&o);
+    putint(&o, q->id);
+    putstr(&o, q->sid);
+    putend(&o);
+    putend(&o);
+    putkey(&o, "head");
+    putraw(&o, head);
+    putkey(&o, "panel");
+    putraw(&o, panel);
+    putend(&o);
+    return finish(&b);
+}
+
 // Answer the requests of a batch for one repository, that of request
 // first and those after it with the same root, with one run of git:
 // the head and the status, for the engine to reply to each, under the
@@ -1025,7 +1664,7 @@ static Str gitanswer(GitWork *w, Arena *a, Arena scratch, Slice<GitAsk> asks, iz
     Str     root = asks[first].root;
     GitAsk *q    = &asks[first];
     for (iz i = first+1; i < asks.len; i++) {
-        q = asks[i].root==root ? &asks[i] : q;
+        q = !asks[i].panel.len && asks[i].root==root ? &asks[i] : q;
     }
     GitHead h      = githead(w->os, a, q->cwd, q->ceiling, HOST_WINDOWS);
     Str     head   = githeadjson(a, &h);
@@ -1045,7 +1684,7 @@ static Str gitanswer(GitWork *w, Arena *a, Arena scratch, Slice<GitAsk> asks, iz
     putkey(&o, "waiters");
     putarray(&o);
     for (iz i = first; i < asks.len; i++) {
-        if (!asks[i].done && asks[i].root==root) {
+        if (!asks[i].done && !asks[i].panel.len && asks[i].root==root) {
             asks[i].done = 1;
             putarray(&o);
             putint(&o, asks[i].id);
@@ -1087,7 +1726,9 @@ static void gitthread(void *arg)
                 continue;
             }
             Arena a      = perm;
-            Str   answer = gitanswer(w, &a, scratch, asks, i);
+            Str   answer = asks[i].panel.len
+                             ? gitpanelanswer(w, &a, scratch, &asks[i])
+                             : gitanswer(w, &a, scratch, asks, i);
             if (!answer.data) {
                 return;  // the engine stopped
             }
@@ -1147,7 +1788,7 @@ static Str gitsessdir(Engine *e, Arena *a, Str sid, b32 *nofolder, Str *ceiling)
 
 // Queue a request for the worker: null if queued, else why not.
 static Str gitqueue(Engine *e, Arena scratch, i64 id, Str sid, Str cwd,
-                    Str ceiling, Str root, Str worktree = {})
+                    Str ceiling, Str root, Str worktree = {}, Str panel = {})
 {
     GitWork *w = gitwork(e);
     if (!w) {
@@ -1178,6 +1819,10 @@ static Str gitqueue(Engine *e, Arena scratch, i64 id, Str sid, Str cwd,
     if (worktree.len) {
         putkey(&o, "worktree");
         putraw(&o, worktree);
+    }
+    if (panel.len) {
+        putkey(&o, "panel");
+        putraw(&o, panel);
     }
     putkey(&o, "env");
     putarray(&o);
@@ -1216,6 +1861,39 @@ static void cmdgit(Engine *e, Arena scratch, i64 id, Json *j)
         return;
     }
     GitHead h       = githead(e->os, &scratch, cwd, ceiling, HOST_WINDOWS);
+    Str     op      = jsonstr(jsonget(j, "op"));
+    if (op.len) {
+        if (!h.repo) {
+            Str head  = githeadjson(&scratch, &h);
+            Str panel = gitpanelerr(&scratch, op, "not in a git repository");
+            Buf b(&scratch, 256 + head.len + panel.len);
+            EvOut w = evbegin(&b, sid, 0, os_time(e->os), EV_REPLY);
+            putintkey(&w.json, "id", id);
+            putintkey(&w.json, "ok", 1);
+            putkey(&w.json, "head");
+            putraw(&w.json, head);
+            putkey(&w.json, "panel");
+            putraw(&w.json, panel);
+            emit(e, evend(&w));
+            return;
+        }
+        Str err = gitqueue(e, scratch, id, sid, cwd, ceiling, h.root, {}, j->raw);
+        if (!err.len) {
+            return;  // gitdone replies
+        }
+        Str head  = githeadjson(&scratch, &h);
+        Str panel = gitpanelerr(&scratch, op, err);
+        Buf b(&scratch, 256 + head.len + panel.len);
+        EvOut w = evbegin(&b, sid, 0, os_time(e->os), EV_REPLY);
+        putintkey(&w.json, "id", id);
+        putintkey(&w.json, "ok", 1);
+        putkey(&w.json, "head");
+        putraw(&w.json, head);
+        putkey(&w.json, "panel");
+        putraw(&w.json, panel);
+        emit(e, evend(&w));
+        return;
+    }
     Str     status  = {};
     if (h.repo && jsonflag(jsonget(j, "status"), 0)) {
         Str err = gitqueue(e, scratch, id, sid, cwd, ceiling, h.root);
@@ -1245,18 +1923,25 @@ static void gitdone(Engine *e, Arena scratch, Str answer)
     JsonDoc d      = jsonparse(&scratch, answer);
     Json   *head   = jsonget(d.root, "head");
     Json   *status = jsonget(d.root, "status");
+    Json   *panel  = jsonget(d.root, "panel");
     for (Json *k = jsonget(d.root, "waiters")->child; k; k = k->next) {
         e->git->pending--;
         Arena t   = scratch;
         Str   sid = jsonstr(jsonat(k, 1));
-        Buf   b(&t, 256 + head->raw.len + status->raw.len);
+        Buf   b(&t, 256 + head->raw.len + status->raw.len + panel->raw.len);
         EvOut w = evbegin(&b, sid, 0, os_time(e->os), EV_REPLY);
         putintkey(&w.json, "id", jsonint(jsonat(k, 0), 0));
         putintkey(&w.json, "ok", 1);
         putkey(&w.json, "head");
         putjson(&w.json, head);
-        putkey(&w.json, "status");
-        putjson(&w.json, status);
+        if (status->type != JSON_MISSING) {
+            putkey(&w.json, "status");
+            putjson(&w.json, status);
+        }
+        if (panel->type != JSON_MISSING) {
+            putkey(&w.json, "panel");
+            putjson(&w.json, panel);
+        }
         if (jsonat(k, 2)->type != JSON_MISSING) {
             putkey(&w.json, "worktree");
             putjson(&w.json, jsonat(k, 2));

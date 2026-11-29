@@ -12532,6 +12532,647 @@ static void drawchanges(Gui *g)
     itemtip("git took %lld ms", (long long)c->ms);
 }
 
+// Render a unified diff with colored +/-/@@ lines in monospace.
+static void drawgitdiff(Gui *g)
+{
+    GitPanel *gp  = &g->gitp;
+    Arena     a   = g->frame;
+    Palette  *pal = g->pal;
+
+    if (gp->diff_id) {
+        ImGui::TextDisabled("Loading diff\xe2\x80\xa6");
+        return;
+    }
+    if (!gp->diff_text.len) {
+        if (gp->diff_bin) {
+            ImGui::TextDisabled("Binary file");
+        } else if (gp->sel_path.len || gp->sel_oid.len) {
+            ImGui::TextDisabled("No diff");
+        } else {
+            ImGui::TextDisabled("Select a file or commit to view diff");
+        }
+        return;
+    }
+
+    if (gp->diff_path.len) {
+        ImGui::TextDisabled("%s%s", cstr0(&a, gp->diff_path),
+                            gp->diff_staged ? " (staged)" :
+                            gp->diff_untracked ? " (untracked)" : "");
+    } else if (gp->diff_oid.len) {
+        ImGui::TextDisabled("Commit %s", cstr0(&a, utf8head(gp->diff_oid, 12)));
+    }
+    if (gp->diff_cut) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(truncated)");
+    }
+
+    if (ImGui::BeginChild("##gitdiff", v2(0, 0), ImGuiChildFlags_Borders,
+                          ImGuiWindowFlags_HorizontalScrollbar)) {
+        if (g->fonts.mono) {
+            ImGui::PushFont(g->fonts.mono, 0.0f);
+        }
+        Str rest = gp->diff_text;
+        while (rest.len) {
+            iz n = 0;
+            for (; n<rest.len && rest[n]!='\n'; n++) {}
+            Str line = takehead(rest, n);
+            if (line.len && line[line.len-1]=='\r') line.len--;
+            rest = n<rest.len ? cuthead(rest, n+1) : Str{};
+
+            u32 col = pal->paneltext;
+            b32 colored = 1;
+            if (startswith(line, "+++") || startswith(line, "---") ||
+                startswith(line, "diff ") || startswith(line, "index ")) {
+                col = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+            } else if (startswith(line, "@@")) {
+                col = pal->amber;
+            } else if (line.len && line[0]=='+') {
+                col = pal->ok;
+            } else if (line.len && line[0]=='-') {
+                col = pal->bad;
+            } else {
+                colored = 0;
+            }
+            if (colored) ImGui::PushStyleColor(ImGuiCol_Text, col);
+            ImGui::TextUnformatted(line.cdata, line.cdata + line.len);
+            if (colored) ImGui::PopStyleColor();
+        }
+        if (g->fonts.mono) {
+            ImGui::PopFont();
+        }
+    }
+    ImGui::EndChild();
+}
+
+// Render SourceGit-style commit graph lanes for one row.
+static void drawgitgraphcell(Gui *g, GitCommit *c, f32 rowh)
+{
+    ImDrawList *dl  = ImGui::GetWindowDrawList();
+    ImVec2      p0  = ImGui::GetCursorScreenPos();
+    f32         lw  = 12.0f * g->scale;
+    f32         cx  = p0.x + ((f32)c->lane + 0.5f) * lw + 4.0f * g->scale;
+    f32         cy  = p0.y + rowh * 0.5f;
+    f32         top = p0.y;
+    f32         bot = p0.y + rowh;
+    f32         th  = 1.8f * g->scale;
+    static u32 const cols[8] = {
+        IM_COL32( 86, 156, 214, 255),
+        IM_COL32( 78, 201, 176, 255),
+        IM_COL32(206, 145, 120, 255),
+        IM_COL32(197, 134, 192, 255),
+        IM_COL32(220, 220, 170, 255),
+        IM_COL32(181, 206, 168, 255),
+        IM_COL32(244,  71,  71, 255),
+        IM_COL32(156, 220, 254, 255),
+    };
+
+    for (i32 k = 0; k < 16; k++) {
+        f32 lx  = p0.x + ((f32)k + 0.5f) * lw + 4.0f * g->scale;
+        u32 col = cols[k & 7];
+        if ((c->inmask & (1u << k)) && (c->outmask & (1u << k)) && k != c->lane) {
+            dl->AddLine(v2(lx, top), v2(lx, bot), col, th);
+        } else if (k == c->lane) {
+            if (c->inmask & (1u << k)) {
+                dl->AddLine(v2(lx, top), v2(lx, cy), col, th);
+            }
+            if (c->outmask & (1u << k)) {
+                dl->AddLine(v2(lx, cy), v2(lx, bot), col, th);
+            }
+        }
+        if (c->mergemask & (1u << k)) {
+            dl->AddBezierCubic(v2(lx, top), v2(lx, cy), v2(cx, top), v2(cx, cy), col, th);
+        }
+        if ((c->parentmask & (1u << k)) && k != c->lane) {
+            dl->AddBezierCubic(v2(cx, cy), v2(cx, bot), v2(lx, cy), v2(lx, bot), col, th);
+        }
+    }
+    u32 ncol = cols[c->lane & 7];
+    f32 rad  = 3.8f * g->scale;
+    dl->AddCircleFilled(v2(cx, cy), rad, ncol);
+    if (c->refs.len) {
+        dl->AddCircle(v2(cx, cy), rad + 1.5f*g->scale, IM_COL32(255, 255, 255, 200), 0, 1.2f*g->scale);
+    }
+    ImGui::Dummy(v2(6 * lw, rowh));
+}
+
+// The Git pane: SourceGit-inspired repository view (navigator, working copy,
+// commit graph + history, commit detail, and diff viewer).
+static void drawgit(Gui *g)
+{
+    GuiSession *s   = g->sess;
+    GitPanel   *gp  = &g->gitp;
+    Arena       a   = g->frame;
+    Palette    *pal = g->pal;
+    if (!gp->inited) {
+        gp->inited      = 1;
+        gp->sidebar     = 1;
+        gp->allbranches = 1;
+    }
+
+    Str       why  = s ? hostwhy(g, s, "git") : Str("No session");
+    GitWatch *w    = s ? &s->git : 0;
+    Str       note = why;
+    if (!note.len && w->state==GITW_NONE) {
+        note = "Not in a git repository";
+    } else if (!note.len && (w->state==GITW_UNKNOWN || gp->s!=s)) {
+        note = "Reading\xe2\x80\xa6";
+    }
+    if (note.len) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextDisabled("%s", cstr0(&a, note));
+        ImGui::PopTextWrapPos();
+        return;
+    }
+
+    b32 busy = gp->act_id != 0 || gp->overview_id != 0;
+
+    // 1. Top Toolbar
+    if (ImGui::Button(gp->sidebar ? "<" : ">")) {
+        gp->sidebar = !gp->sidebar;
+    }
+    itemtip(gp->sidebar ? "Hide repository sidebar" : "Show repository sidebar");
+    ImGui::SameLine();
+
+    Str bname = gp->branch.len ? gp->branch : w->branch;
+    if (!gp->branch.len && w->detached) {
+        bname = concat(&a, "Detached@", utf8head(w->oid, 8));
+    }
+    ImGui::AlignTextToFramePadding();
+    text(concat(&a, "\xee\x82\xa0 ", bname.len ? bname : Str("HEAD")));
+    if (gp->ab && (gp->ahead || gp->behind)) {
+        Buf ab(&a, 32);
+        if (gp->ahead)  { print(&ab, " \xe2\x86\x91"); print(&ab, gp->ahead); }
+        if (gp->behind) { print(&ab, " \xe2\x86\x93"); print(&ab, gp->behind); }
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", cstr0(&a, finish(&ab)));
+    }
+    if (w->op.len) {
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Text, pal->amber);
+        text(w->op);
+        ImGui::PopStyleColor();
+    }
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(busy);
+    if (iconbutton(ICON_REFRESH "##gitrefresh")) {
+        gitpanelask(g, s);
+    }
+    itemtip("Refresh repository");
+    ImGui::SameLine();
+    if (ImGui::Button("Fetch")) {
+        gitpanelact(g, s, "fetch");
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Pull")) {
+        gitpanelact(g, s, "pull");
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Push")) {
+        gitpanelact(g, s, "push");
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Branch+")) {
+        gp->branchname[0]  = 0;
+        gp->openbranchmodal = 1;
+    }
+    itemtip("Create and checkout new branch");
+    ImGui::SameLine();
+    if (ImGui::Button("Stash+")) {
+        gp->stashmsg[0]    = 0;
+        gp->openstashmodal = 1;
+    }
+    itemtip("Stash uncommitted changes");
+    ImGui::EndDisabled();
+
+    // Right-aligned view mode buttons
+    iz nchanges = gp->unstaged.len + gp->staged.len;
+    Buf clbl(&a, 32);
+    print(&clbl, "Changes (");
+    print(&clbl, (i64)nchanges);
+    print(&clbl, ")");
+    Str cstr = finish(&clbl);
+    f32 bw1  = ImGui::CalcTextSize(cstr0(&a, cstr)).x + ImGui::GetStyle().FramePadding.x*2;
+    f32 bw2  = ImGui::CalcTextSize("History").x + ImGui::GetStyle().FramePadding.x*2;
+    f32 rx   = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - (bw1 + bw2 + ImGui::GetStyle().ItemSpacing.x);
+    if (rx > rightof()) {
+        ImGui::SameLine(rx);
+    } else {
+        ImGui::SameLine();
+    }
+    if (gp->tab == 0) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetColorU32(ImGuiCol_ButtonActive));
+    if (ImGui::Button(cstr0(&a, cstr))) gp->tab = 0;
+    if (gp->tab == 0) ImGui::PopStyleColor();
+    ImGui::SameLine();
+    if (gp->tab == 1) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetColorU32(ImGuiCol_ButtonActive));
+    if (ImGui::Button("History")) gp->tab = 1;
+    if (gp->tab == 1) ImGui::PopStyleColor();
+
+    // Modals for Branch+ and Stash+
+    if (gp->openbranchmodal) {
+        ImGui::OpenPopup("New Branch");
+        gp->openbranchmodal = 0;
+    }
+    if (ImGui::BeginPopupModal("New Branch", 0, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Name", gp->branchname, sizeof(gp->branchname));
+        b32 valid = gp->branchname[0] != 0;
+        ImGui::BeginDisabled(!valid);
+        if (ImGui::Button("Create & Checkout")) {
+            Str nm{(u8 *)gp->branchname, (iz)__builtin_strlen(gp->branchname)};
+            gitpanelact(g, s, "branch_create", {}, {}, nm);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+    if (gp->openstashmodal) {
+        ImGui::OpenPopup("Stash Changes");
+        gp->openstashmodal = 0;
+    }
+    if (ImGui::BeginPopupModal("Stash Changes", 0, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::InputText("Message (optional)", gp->stashmsg, sizeof(gp->stashmsg));
+        if (ImGui::Button("Stash")) {
+            Str msg{(u8 *)gp->stashmsg, (iz)__builtin_strlen(gp->stashmsg)};
+            gitpanelact(g, s, "stash_push", {}, {}, msg);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    if (gp->err.len || gp->acterr.len) {
+        Str e = gp->acterr.len ? gp->acterr : gp->err;
+        ImGui::PushStyleColor(ImGuiCol_Text, pal->bad);
+        ImGui::TextWrapped("%s", cstr0(&a, e));
+        ImGui::PopStyleColor();
+    } else if (gp->actmsg.len) {
+        ImGui::PushStyleColor(ImGuiCol_Text, pal->ok);
+        ImGui::TextUnformatted(gp->actmsg.cdata, gp->actmsg.cdata + gp->actmsg.len);
+        ImGui::PopStyleColor();
+    }
+
+    ImGui::Separator();
+
+    // 2. Left Sidebar (Repository Navigator)
+    f32 sidew = gp->sidebar ? 190.0f * g->scale : 0.0f;
+    if (gp->sidebar) {
+        if (ImGui::BeginChild("##gitside", v2(sidew, 0), ImGuiChildFlags_Borders)) {
+            ImGui::TextDisabled("WORKSPACE");
+            if (ImGui::Selectable(cstr0(&a, cstr), gp->tab == 0)) {
+                gp->tab = 0;
+            }
+            if (ImGui::Selectable("All Commits", gp->tab == 1)) {
+                gp->tab = 1;
+            }
+            ImGui::Spacing();
+
+            if (ImGui::TreeNodeEx("LOCAL BRANCHES", ImGuiTreeNodeFlags_DefaultOpen)) {
+                for (iz i = 0; i < gp->branches.len; i++) {
+                    GitBranch *br = &gp->branches[i];
+                    if (br->remote) continue;
+                    ImGui::PushID((i32)i);
+                    Str lbl = br->head ? concat(&a, "* ", br->name) : br->name;
+                    if (br->head) ImGui::PushStyleColor(ImGuiCol_Text, pal->ok);
+                    if (ImGui::Selectable(cstr0(&a, lbl), false, ImGuiSelectableFlags_AllowDoubleClick)) {
+                        if (ImGui::IsMouseDoubleClicked(0) && !br->head) {
+                            gitpanelact(g, s, "checkout", {}, br->name);
+                        }
+                    }
+                    if (br->head) ImGui::PopStyleColor();
+                    if (ImGui::BeginPopupContextItem()) {
+                        if (ImGui::MenuItem("Checkout", 0, false, !br->head)) {
+                            gitpanelact(g, s, "checkout", {}, br->name);
+                        }
+                        if (ImGui::MenuItem("Merge into current", 0, false, !br->head)) {
+                            gitpanelact(g, s, "merge", {}, br->name);
+                        }
+                        if (ImGui::MenuItem("Rebase onto", 0, false, !br->head)) {
+                            gitpanelact(g, s, "rebase", {}, br->name);
+                        }
+                        ImGui::Separator();
+                        if (ImGui::MenuItem("Delete", 0, false, !br->head)) {
+                            gitpanelact(g, s, "branch_delete", {}, br->name);
+                        }
+                        ImGui::EndPopup();
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::TreePop();
+            }
+
+            if (ImGui::TreeNodeEx("REMOTES")) {
+                for (iz i = 0; i < gp->branches.len; i++) {
+                    GitBranch *br = &gp->branches[i];
+                    if (!br->remote) continue;
+                    ImGui::PushID((i32)(1000 + i));
+                    if (ImGui::Selectable(cstr0(&a, br->name), false)) {
+                    }
+                    if (ImGui::BeginPopupContextItem()) {
+                        iz sl = find(br->name, "/");
+                        Str loc = sl>=0 ? cuthead(br->name, sl+1) : br->name;
+                        if (ImGui::MenuItem("Checkout (track)")) {
+                            gitpanelact(g, s, "checkout", {}, br->name, loc, 1);
+                        }
+                        if (ImGui::MenuItem("Merge into current")) {
+                            gitpanelact(g, s, "merge", {}, br->name);
+                        }
+                        ImGui::EndPopup();
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::TreePop();
+            }
+
+            if (ImGui::TreeNodeEx("TAGS")) {
+                for (iz i = 0; i < gp->tags.len; i++) {
+                    GitTag *tg = &gp->tags[i];
+                    ImGui::PushID((i32)(2000 + i));
+                    if (ImGui::Selectable(cstr0(&a, tg->name), false)) {
+                        gp->tab     = 1;
+                        gp->sel_oid = tg->oid;
+                        gitpaneldetailask(g, s, tg->oid);
+                        gitpaneldiffask(g, s, {}, tg->oid, 0, 0);
+                    }
+                    if (ImGui::BeginPopupContextItem()) {
+                        if (ImGui::MenuItem("Checkout")) {
+                            gitpanelact(g, s, "checkout", {}, tg->name);
+                        }
+                        if (ImGui::MenuItem("Delete tag")) {
+                            gitpanelact(g, s, "tag_delete", {}, tg->name);
+                        }
+                        ImGui::EndPopup();
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::TreePop();
+            }
+
+            if (ImGui::TreeNodeEx("STASHES")) {
+                for (iz i = 0; i < gp->stashes.len; i++) {
+                    GitStash *sh = &gp->stashes[i];
+                    ImGui::PushID((i32)(3000 + i));
+                    Str lbl = sh->msg.len ? sh->msg : sh->ref;
+                    if (ImGui::Selectable(cstr0(&a, lbl), gp->sel_oid == sh->ref)) {
+                        gp->tab     = 1;
+                        gp->sel_oid = sh->ref;
+                        gitpaneldetailask(g, s, sh->ref);
+                        gitpaneldiffask(g, s, {}, sh->ref, 0, 0);
+                    }
+                    if (ImGui::BeginPopupContextItem()) {
+                        if (ImGui::MenuItem("Apply")) {
+                            gitpanelact(g, s, "stash_apply", {}, sh->ref);
+                        }
+                        if (ImGui::MenuItem("Pop")) {
+                            gitpanelact(g, s, "stash_pop", {}, sh->ref);
+                        }
+                        if (ImGui::MenuItem("Drop")) {
+                            gitpanelact(g, s, "stash_drop", {}, sh->ref);
+                        }
+                        ImGui::EndPopup();
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::TreePop();
+            }
+        }
+        ImGui::EndChild();
+        ImGui::SameLine();
+    }
+
+    // 3. Main Content Area
+    if (ImGui::BeginChild("##gitmain", v2(0, 0))) {
+        ImVec2 avail = ImGui::GetContentRegionAvail();
+        b32    wide  = avail.x >= 560.0f * g->scale;
+
+        if (gp->tab == 0) {
+            // Working Copy View (SourceGit WorkingCopy)
+            f32 listw = wide ? avail.x * 0.42f : avail.x;
+            f32 listh = wide ? 0.0f : avail.y * 0.50f;
+            if (ImGui::BeginChild("##gitwc", v2(listw, listh))) {
+                f32 commith = 110.0f * g->scale;
+                if (ImGui::BeginChild("##gitfiles", v2(0, -commith), ImGuiChildFlags_Borders)) {
+                    // Unstaged
+                    ImGui::TextDisabled("UNSTAGED (%lld)", (long long)gp->unstaged.len);
+                    if (gp->unstaged.len) {
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Stage All")) {
+                            gitpanelact(g, s, "stage");
+                        }
+                    }
+                    for (iz i = 0; i < gp->unstaged.len; i++) {
+                        ChangeRow *r   = &gp->unstaged[i];
+                        b32        sel = !gp->sel_staged && gp->sel_path == r->path;
+                        b32        unt = r->x == '?';
+                        ImGui::PushID((i32)i);
+                        u8  l   = unt ? '?' : r->y;
+                        u32 col = l=='?' || l=='A' ? pal->ok : l=='D' || l=='U' ? pal->bad : pal->amber;
+                        ImGui::PushStyleColor(ImGuiCol_Text, col);
+                        text(Str{&l, 1});
+                        ImGui::PopStyleColor();
+                        ImGui::SameLine();
+                        f32 btnw = 46.0f * g->scale;
+                        if (ImGui::Selectable(cstr0(&a, r->path), sel, 0,
+                                              v2(ImGui::GetContentRegionAvail().x - btnw, 0))) {
+                            gp->sel_path      = r->path;
+                            gp->sel_staged    = 0;
+                            gp->sel_untracked = unt;
+                            gp->sel_oid       = {};
+                            gitpaneldiffask(g, s, r->path, {}, 0, unt);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("+")) {
+                            gitpanelact(g, s, "stage", r->path);
+                        }
+                        itemtip("Stage file");
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("x")) {
+                            gitpanelact(g, s, "discard", r->path, {}, {}, unt);
+                        }
+                        itemtip(unt ? "Delete untracked file" : "Discard changes");
+                        ImGui::PopID();
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::TextDisabled("STAGED (%lld)", (long long)gp->staged.len);
+                    if (gp->staged.len) {
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Unstage All")) {
+                            gitpanelact(g, s, "unstage");
+                        }
+                    }
+                    for (iz i = 0; i < gp->staged.len; i++) {
+                        ChangeRow *r   = &gp->staged[i];
+                        b32        sel = gp->sel_staged && gp->sel_path == r->path;
+                        ImGui::PushID((i32)(5000 + i));
+                        u8  l   = r->x;
+                        u32 col = l=='A' ? pal->ok : l=='D' ? pal->bad : pal->amber;
+                        ImGui::PushStyleColor(ImGuiCol_Text, col);
+                        text(Str{&l, 1});
+                        ImGui::PopStyleColor();
+                        ImGui::SameLine();
+                        f32 btnw = 24.0f * g->scale;
+                        if (ImGui::Selectable(cstr0(&a, r->path), sel, 0,
+                                              v2(ImGui::GetContentRegionAvail().x - btnw, 0))) {
+                            gp->sel_path      = r->path;
+                            gp->sel_staged    = 1;
+                            gp->sel_untracked = 0;
+                            gp->sel_oid       = {};
+                            gitpaneldiffask(g, s, r->path, {}, 1, 0);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("-")) {
+                            gitpanelact(g, s, "unstage", r->path, {}, {}, gp->unborn);
+                        }
+                        itemtip("Unstage file");
+                        ImGui::PopID();
+                    }
+                }
+                ImGui::EndChild();
+
+                // Commit box
+                ImGui::InputTextMultiline("##commitmsg", gp->commitmsg, sizeof(gp->commitmsg),
+                                          v2(-1, 64.0f * g->scale));
+                bool amend = gp->amend != 0;
+                if (ImGui::Checkbox("Amend", &amend)) {
+                    gp->amend = amend;
+                }
+                ImGui::SameLine();
+                b32 cancommit = gp->commitmsg[0] != 0 && (gp->staged.len > 0 || gp->amend) && !busy;
+                ImGui::BeginDisabled(!cancommit);
+                if (ImGui::Button("Commit", v2(-1, 0))) {
+                    Str msg{(u8 *)gp->commitmsg, (iz)__builtin_strlen(gp->commitmsg)};
+                    gitpanelact(g, s, "commit", {}, {}, msg, gp->amend);
+                }
+                ImGui::EndDisabled();
+            }
+            ImGui::EndChild();
+
+            if (wide) ImGui::SameLine();
+            if (ImGui::BeginChild("##gitwcdiff", v2(0, 0))) {
+                drawgitdiff(g);
+            }
+            ImGui::EndChild();
+        } else {
+            // History & Commit Graph View (SourceGit Histories + CommitDetail)
+            f32 filt_w = ImGui::GetContentRegionAvail().x - 160.0f * g->scale;
+            ImGui::SetNextItemWidth(filt_w > 120.0f ? filt_w : 120.0f);
+            if (ImGui::InputTextWithHint("##gitfilter", "Filter commits by message\xe2\x80\xa6",
+                                         gp->filter, sizeof(gp->filter),
+                                         ImGuiInputTextFlags_EnterReturnsTrue)) {
+                gitpanelask(g, s);
+            }
+            ImGui::SameLine();
+            bool solo = !gp->allbranches;
+            if (ImGui::Checkbox("Current Branch", &solo)) {
+                gp->allbranches = !solo;
+                gitpanelask(g, s);
+            }
+
+            f32 graphh = gp->sel_oid.len ? avail.y * 0.50f : 0.0f;
+            ImGuiTableFlags tflags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
+                                     ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_BordersInnerV;
+            if (ImGui::BeginTable("##gitgraph", 4, tflags, v2(0, graphh))) {
+                ImGui::TableSetupColumn("Graph", ImGuiTableColumnFlags_WidthFixed, 76.0f * g->scale);
+                ImGui::TableSetupColumn("Message", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Author", ImGuiTableColumnFlags_WidthFixed, 110.0f * g->scale);
+                ImGui::TableSetupColumn("SHA", ImGuiTableColumnFlags_WidthFixed, 64.0f * g->scale);
+                ImGui::TableHeadersRow();
+
+                f32 rowh = ImGui::GetTextLineHeight() + 6.0f * g->scale;
+                ImGuiListClipper clip;
+                clip.Begin((i32)gp->commits.len, rowh);
+                while (clip.Step()) {
+                    for (i32 i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
+                        GitCommit *c   = &gp->commits[i];
+                        b32        sel = gp->sel_oid == c->oid;
+                        ImGui::TableNextRow(0, rowh);
+                        ImGui::TableNextColumn();
+                        drawgitgraphcell(g, c, rowh);
+
+                        ImGui::TableNextColumn();
+                        ImGui::PushID(i);
+                        if (ImGui::Selectable("##row", sel,
+                                              ImGuiSelectableFlags_SpanAllColumns |
+                                              ImGuiSelectableFlags_AllowOverlap,
+                                              v2(0, rowh))) {
+                            gp->sel_oid = c->oid;
+                            gitpaneldetailask(g, s, c->oid);
+                            gitpaneldiffask(g, s, {}, c->oid, 0, 0);
+                        }
+                        ImGui::SameLine(0, 0);
+                        if (c->refs.len) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, pal->ok);
+                            text(concat(&a, "[", concat(&a, c->refs, "] ")));
+                            ImGui::PopStyleColor();
+                            ImGui::SameLine(0, 0);
+                        }
+                        text(c->subject);
+                        ImGui::PopID();
+
+                        ImGui::TableNextColumn();
+                        ImGui::TextDisabled("%s", cstr0(&a, c->author));
+
+                        ImGui::TableNextColumn();
+                        ImGui::TextDisabled("%s", cstr0(&a, utf8head(c->oid, 7)));
+                    }
+                }
+                ImGui::EndTable();
+            }
+
+            if (gp->sel_oid.len) {
+                ImGui::Separator();
+                f32 detw = wide ? avail.x * 0.38f : avail.x;
+                f32 deth = wide ? 0.0f : avail.y * 0.22f;
+                if (ImGui::BeginChild("##gitdetail", v2(detw, deth), ImGuiChildFlags_Borders)) {
+                    if (gp->detail_id) {
+                        ImGui::TextDisabled("Loading commit\xe2\x80\xa6");
+                    } else {
+                        ImGui::TextDisabled("SHA: %s", cstr0(&a, utf8head(gp->detail_fulloid.len ? gp->detail_fulloid : gp->sel_oid, 12)));
+                        if (gp->detail_author.len) {
+                            ImGui::TextDisabled("Author: %s", cstr0(&a, gp->detail_author));
+                        }
+                        if (gp->detail_body.len) {
+                            ImGui::PushTextWrapPos(0);
+                            text(gp->detail_body);
+                            ImGui::PopTextWrapPos();
+                        }
+                        ImGui::Separator();
+                        for (iz i = 0; i < gp->detail_files.len; i++) {
+                            GitCommitFile *f = &gp->detail_files[i];
+                            ImGui::PushID((i32)i);
+                            u8  l   = f->st.len ? f->st[0] : 'M';
+                            u32 col = l=='A' ? pal->ok : l=='D' ? pal->bad : pal->amber;
+                            ImGui::PushStyleColor(ImGuiCol_Text, col);
+                            text(Str{&l, 1});
+                            ImGui::PopStyleColor();
+                            ImGui::SameLine();
+                            if (ImGui::Selectable(cstr0(&a, f->path), gp->diff_path == f->path)) {
+                                gitpaneldiffask(g, s, f->path, gp->sel_oid, 0, 0);
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                }
+                ImGui::EndChild();
+                if (wide) ImGui::SameLine();
+                if (ImGui::BeginChild("##gitcdiff", v2(0, 0))) {
+                    drawgitdiff(g);
+                }
+                ImGui::EndChild();
+            }
+        }
+    }
+    ImGui::EndChild();
+}
+
 // The last n lines of s.
 static Str lastlines(Str s, i32 n)
 {
@@ -20492,6 +21133,19 @@ static void dockwindows(Gui *g)
         g->changesshown = beginpane(g, PANE_CHANGES);
         if (g->changesshown) {
             drawchanges(g);
+        }
+        ImGui::End();
+    }
+    g->gitshown = 0;
+    if (show[PANE_GIT]) {
+        near = saveddock("Changes");
+        near = near ? near : saveddock("Plan");
+        if (near) {
+            ImGui::SetNextWindowDockID(near, ImGuiCond_FirstUseEver);
+        }
+        g->gitshown = beginpane(g, PANE_GIT);
+        if (g->gitshown) {
+            drawgit(g);
         }
         ImGui::End();
     }

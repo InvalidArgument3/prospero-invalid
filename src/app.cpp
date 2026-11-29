@@ -1038,6 +1038,108 @@ struct Changes {
     byte            *base;
 };
 
+// SourceGit-inspired Git panel state (drawgit, ongitpanel).
+struct GitBranch {
+    Str name;
+    Str oid;
+    Str upstream;
+    Str track;
+    b32 head;
+    b32 remote;
+};
+
+struct GitTag {
+    Str name;
+    Str oid;
+};
+
+struct GitStash {
+    Str ref;
+    Str msg;
+    Str time;
+};
+
+struct GitCommit {
+    Str oid;
+    Str parents;
+    Str author;
+    Str time;
+    Str refs;
+    Str subject;
+    i32 lane;
+    u32 inmask;
+    u32 outmask;
+    u32 mergemask;
+    u32 parentmask;
+};
+
+struct GitCommitFile {
+    Str st;
+    Str path;
+    Str orig;
+};
+
+struct GitPanel {
+    GuiSession          *s;
+    i64                  overview_id;
+    i64                  diff_id;
+    i64                  detail_id;
+    i64                  act_id;
+    b32                  stale;
+    b32                  sidebar;       // 1 = left navigator shown
+    i32                  tab;           // 0 = Working Copy, 1 = History
+    b32                  allbranches;   // 1 = --all, 0 = current branch
+    b32                  inited;
+    Str                  err;
+    Str                  acterr;
+    Str                  actmsg;
+    Str                  branch;
+    Str                  upstream;
+    i64                  ahead;
+    i64                  behind;
+    b32                  ab;
+    b32                  unborn;
+    b32                  detached;
+    Slice<ChangeRow>     unstaged;
+    Slice<ChangeRow>     staged;
+    Slice<GitBranch>     branches;
+    Slice<GitTag>        tags;
+    Slice<GitStash>      stashes;
+    Slice<GitCommit>     commits;
+    Str                  sel_path;
+    b32                  sel_staged;
+    b32                  sel_untracked;
+    Str                  sel_oid;
+    Str                  detail_oid;
+    Str                  detail_fulloid;
+    Str                  detail_parents;
+    Str                  detail_author;
+    Str                  detail_email;
+    Str                  detail_body;
+    Str                  detail_time;
+    Slice<GitCommitFile> detail_files;
+    Str                  diff_path;
+    Str                  diff_oid;
+    Str                  diff_text;
+    b32                  diff_staged;
+    b32                  diff_untracked;
+    b32                  diff_bin;
+    b32                  diff_cut;
+    char                 commitmsg[4096];
+    b32                  amend;
+    char                 filter[256];
+    char                 branchname[128];
+    char                 stashmsg[256];
+    b32                  openbranchmodal;
+    b32                  openstashmodal;
+    Arena                mem;
+    byte                *base;
+    Arena                diffmem;
+    byte                *diffbase;
+    Arena                detailmem;
+    byte                *detailbase;
+};
+
 // A row of the Permissions pane (onperms): a "root" of the workspace (why from where), a "path"
 // granted or denied (access read, write or deny, or none, turned off
 // here), and the other kinds: "desktop" (name, a class), "mcp" (name, a
@@ -1704,8 +1806,10 @@ struct Gui {
     i64                lastcontent;
     b32                jobsvisible;  // the Jobs window drew last frame
     b32                changesshown; // the Changes pane drew last frame
+    b32                gitshown;     // the Git pane drew last frame
     b32                gitfocused;   // the window had the focus (guigit)
     b32                gitpane;      // and the Changes pane showed
+    b32                gitpanelpane; // and the Git pane showed
     b32                branchcut;    // the session bar's branch was cut short
     b32                jobsdirty;    // job output it has not shown
     b32                jobsdue;      // and this frame shows it
@@ -1866,6 +1970,7 @@ struct Gui {
     i64                planreads;  // its replies, for the checklist
     b32                planreadhold; // the checklist's: it waits to ask
     Changes            changes;    // the Changes pane's
+    GitPanel           gitp;       // the Git pane's
     Perms              perms;      // the Permissions pane's
     b32                permsshown; // and whether it drew this frame
     i32                helppage;   // the Help window's topic (HELP_*)
@@ -6875,6 +6980,371 @@ static void ongit(Gui *g, GuiSession *s, i64 id, Json *j, b32 ok)
     }
 }
 
+static void gitpanelask(Gui *g, GuiSession *s);
+static void gitpaneldiffask(Gui *g, GuiSession *s, Str path, Str oid, b32 staged, b32 untracked);
+static void gitpaneldetailask(Gui *g, GuiSession *s, Str oid);
+
+// Compute SourceGit-style commit graph lanes in topological order (up to 16 lanes).
+static void gitpanelgraph(Slice<GitCommit> commits)
+{
+    Str active[16] = {};
+    i32 nlanes     = 0;
+    for (iz i = 0; i < commits.len; i++) {
+        GitCommit *c    = &commits[i];
+        i32        lane = -1;
+        u32        inm  = 0;
+        u32        mrg  = 0;
+        for (i32 k = 0; k < nlanes; k++) {
+            if (active[k].len) {
+                inm |= 1u << k;
+                if (active[k] == c->oid) {
+                    if (lane < 0) {
+                        lane = k;
+                    } else {
+                        mrg |= 1u << k;
+                        active[k] = {};
+                    }
+                }
+            }
+        }
+        if (lane < 0) {
+            for (i32 k = 0; k < 16; k++) {
+                if (!active[k].len) {
+                    lane = k;
+                    if (k >= nlanes) nlanes = k + 1;
+                    break;
+                }
+            }
+            if (lane < 0) lane = 0;
+        }
+        c->lane      = lane;
+        c->inmask    = inm;
+        c->mergemask = mrg;
+
+        // First parent continues in this lane; extra parents open/join other lanes
+        Str p0   = {};
+        Str rest = c->parents;
+        iz  sp   = find(rest, " ");
+        if (sp >= 0) {
+            p0   = takehead(rest, sp);
+            rest = cuthead(rest, sp + 1);
+        } else {
+            p0   = rest;
+            rest = {};
+        }
+        active[lane] = p0;
+        u32 pm = 0;
+        while (rest.len) {
+            iz  sp2 = find(rest, " ");
+            Str p   = sp2>=0 ? takehead(rest, sp2) : rest;
+            rest    = sp2>=0 ? cuthead(rest, sp2+1) : Str{};
+            if (!p.len) continue;
+            i32 pk = -1;
+            for (i32 k = 0; k < nlanes; k++) {
+                if (active[k] == p) {
+                    pk = k;
+                    break;
+                }
+            }
+            if (pk < 0) {
+                for (i32 k = 0; k < 16; k++) {
+                    if (!active[k].len) {
+                        pk = k;
+                        if (k >= nlanes) nlanes = k + 1;
+                        active[k] = p;
+                        break;
+                    }
+                }
+            }
+            if (pk >= 0) {
+                pm |= 1u << pk;
+            }
+        }
+        c->parentmask = pm;
+        u32 outm = 0;
+        for (i32 k = 0; k < nlanes; k++) {
+            if (active[k].len) {
+                outm |= 1u << k;
+            }
+        }
+        c->outmask = outm;
+        while (nlanes>0 && !active[nlanes-1].len) {
+            nlanes--;
+        }
+    }
+}
+
+static void ongitpanel(Gui *g, GuiSession *s, i64 id, Json *j, b32 ok, Str err)
+{
+    GitPanel *gp = &g->gitp;
+    scheddirty(&g->sched);
+    Json *p   = jsonget(j, "panel");
+    Str   op  = jsonstr(jsonget(p, "op"));
+    b32   pok = ok && jsonint(jsonget(p, "ok"), 0)!=0;
+    Str   perr = !ok ? (err.len ? err : Str("git failed"))
+                     : jsonstr(jsonget(p, "err"));
+
+    if (id == gp->overview_id) {
+        gp->overview_id = 0;
+        if (!gp->base) {
+            gp->mem  = newarena(os_reserve(g->os, CHANGES_MEM));
+            gp->base = gp->mem.beg;
+        }
+        gp->mem.beg = gp->base;
+        Arena *m    = &gp->mem;
+        gp->s       = s;
+        gp->err     = pok ? Str{} : clone(m, perr.len ? perr : Str("git failed"));
+        gp->branch   = clone(m, jsonstr(jsonget(p, "branch")));
+        gp->upstream = clone(m, jsonstr(jsonget(p, "upstream")));
+        gp->ahead    = jsonint(jsonget(p, "ahead"), -1);
+        gp->behind   = jsonint(jsonget(p, "behind"), -1);
+        gp->ab       = gp->ahead>=0 && gp->behind>=0;
+        gp->unborn   = jsonint(jsonget(p, "unborn"), 0) != 0;
+        gp->detached = jsonint(jsonget(p, "detached"), 0) != 0;
+
+        // Split files into staged and unstaged
+        gp->unstaged = {};
+        gp->staged   = {};
+        Json *files = jsonget(p, "files");
+        for (Json *k = files->child; k; k = k->next) {
+            Str xy   = jsonstr(jsonget(k, "xy"));
+            Str path = jsonstr(jsonget(k, "path"));
+            Str orig = jsonstr(jsonget(k, "orig"));
+            u8  x    = xy.len>0 ? xy[0] : '?';
+            u8  y    = xy.len>1 ? xy[1] : '?';
+            if (x!='.' && x!='?') {
+                ChangeRow r = {};
+                r.x    = x;
+                r.y    = y;
+                r.path = clone(m, path);
+                r.orig = clone(m, orig);
+                gp->staged = push(m, gp->staged, r);
+            }
+            if (y!='.' || x=='?') {
+                ChangeRow r = {};
+                r.x    = x;
+                r.y    = y;
+                r.path = clone(m, path);
+                r.orig = clone(m, orig);
+                gp->unstaged = push(m, gp->unstaged, r);
+            }
+        }
+
+        // Branches
+        gp->branches = {};
+        for (Json *k = jsonget(p, "branches")->child; k; k = k->next) {
+            GitBranch b = {};
+            b.name     = clone(m, jsonstr(jsonget(k, "name")));
+            b.oid      = clone(m, jsonstr(jsonget(k, "oid")));
+            b.upstream = clone(m, jsonstr(jsonget(k, "upstream")));
+            b.track    = clone(m, jsonstr(jsonget(k, "track")));
+            b.head     = jsonint(jsonget(k, "head"), 0) != 0;
+            b.remote   = jsonint(jsonget(k, "remote"), 0) != 0;
+            gp->branches = push(m, gp->branches, b);
+        }
+
+        // Tags
+        gp->tags = {};
+        for (Json *k = jsonget(p, "tags")->child; k; k = k->next) {
+            GitTag t = {};
+            t.name = clone(m, jsonstr(jsonget(k, "name")));
+            t.oid  = clone(m, jsonstr(jsonget(k, "oid")));
+            gp->tags = push(m, gp->tags, t);
+        }
+
+        // Stashes
+        gp->stashes = {};
+        for (Json *k = jsonget(p, "stashes")->child; k; k = k->next) {
+            GitStash st = {};
+            st.ref  = clone(m, jsonstr(jsonget(k, "ref")));
+            st.msg  = clone(m, jsonstr(jsonget(k, "msg")));
+            st.time = clone(m, jsonstr(jsonget(k, "time")));
+            gp->stashes = push(m, gp->stashes, st);
+        }
+
+        // Commits
+        gp->commits = {};
+        for (Json *k = jsonget(p, "commits")->child; k; k = k->next) {
+            GitCommit c = {};
+            c.oid     = clone(m, jsonstr(jsonget(k, "oid")));
+            c.parents = clone(m, jsonstr(jsonget(k, "parents")));
+            c.author  = clone(m, jsonstr(jsonget(k, "author")));
+            c.time    = clone(m, jsonstr(jsonget(k, "time")));
+            c.refs    = clone(m, jsonstr(jsonget(k, "refs")));
+            c.subject = clone(m, jsonstr(jsonget(k, "subject")));
+            gp->commits = push(m, gp->commits, c);
+        }
+        gitpanelgraph(gp->commits);
+
+        // Keep selection pointers in perm/current arena valid or clear if gone
+        if (gp->tab == 0 && gp->sel_path.len) {
+            // Re-clone sel_path from m if it still exists, else clear
+            b32 found = 0;
+            Slice<ChangeRow> list = gp->sel_staged ? gp->staged : gp->unstaged;
+            for (iz i = 0; i < list.len; i++) {
+                if (list[i].path == gp->sel_path) {
+                    gp->sel_path = list[i].path;
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                gp->sel_path = {};
+            }
+        }
+        return;
+    }
+
+    if (id == gp->diff_id) {
+        gp->diff_id = 0;
+        if (!gp->diffbase) {
+            gp->diffmem  = newarena(os_reserve(g->os, 1<<20));
+            gp->diffbase = gp->diffmem.beg;
+        }
+        gp->diffmem.beg = gp->diffbase;
+        Arena *m = &gp->diffmem;
+        if (!pok) {
+            gp->diff_text = clone(m, perr);
+            return;
+        }
+        gp->diff_path      = clone(m, jsonstr(jsonget(p, "path")));
+        gp->diff_oid       = clone(m, jsonstr(jsonget(p, "oid")));
+        gp->diff_staged    = jsonint(jsonget(p, "staged"), 0) != 0;
+        gp->diff_untracked = jsonint(jsonget(p, "untracked"), 0) != 0;
+        gp->diff_bin       = jsonint(jsonget(p, "bin"), 0) != 0;
+        gp->diff_cut       = jsonint(jsonget(p, "cut"), 0) != 0;
+        gp->diff_text      = clone(m, jsonstr(jsonget(p, "diff")));
+        return;
+    }
+
+    if (id == gp->detail_id) {
+        gp->detail_id = 0;
+        if (!gp->detailbase) {
+            gp->detailmem  = newarena(os_reserve(g->os, 1<<20));
+            gp->detailbase = gp->detailmem.beg;
+        }
+        gp->detailmem.beg = gp->detailbase;
+        Arena *m = &gp->detailmem;
+        gp->detail_files = {};
+        if (!pok) {
+            gp->detail_body = clone(m, perr);
+            return;
+        }
+        gp->detail_oid     = clone(m, jsonstr(jsonget(p, "oid")));
+        gp->detail_fulloid = clone(m, jsonstr(jsonget(p, "fulloid")));
+        gp->detail_parents = clone(m, jsonstr(jsonget(p, "parents")));
+        gp->detail_author  = clone(m, jsonstr(jsonget(p, "author")));
+        gp->detail_email   = clone(m, jsonstr(jsonget(p, "email")));
+        gp->detail_body    = clone(m, jsonstr(jsonget(p, "body")));
+        gp->detail_time    = clone(m, jsonstr(jsonget(p, "time")));
+        for (Json *k = jsonget(p, "files")->child; k; k = k->next) {
+            GitCommitFile f = {};
+            f.st   = clone(m, jsonstr(jsonget(k, "st")));
+            f.path = clone(m, jsonstr(jsonget(k, "path")));
+            f.orig = clone(m, jsonstr(jsonget(k, "orig")));
+            gp->detail_files = push(m, gp->detail_files, f);
+        }
+        return;
+    }
+
+    if (id == gp->act_id) {
+        gp->act_id = 0;
+        Str what = jsonstr(jsonget(p, "what"));
+        if (!pok) {
+            gp->acterr = clone(&g->perm, perr.len ? perr : Str("git action failed"));
+            gp->actmsg = {};
+        } else {
+            gp->acterr = {};
+            gp->actmsg = what.len ? clone(&g->perm, concat(&g->frame, what, " succeeded")) : Str{};
+            if (what == "commit") {
+                gp->commitmsg[0] = 0;
+                gp->amend = 0;
+            }
+        }
+        gp->stale = 1;
+        gitstale(g, s);
+        if (gp->sel_path.len && gp->tab==0) {
+            gitpaneldiffask(g, s, gp->sel_path, {}, gp->sel_staged, gp->sel_untracked);
+        }
+        return;
+    }
+    (void)op;
+}
+
+static void gitpanelask(Gui *g, GuiSession *s)
+{
+    GitPanel *gp = &g->gitp;
+    if (!s || s->gone || gp->overview_id || !hostcap(s->host, "git") || !hostlive(g, s)) {
+        return;
+    }
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 256);
+    EvOut w = cmdopen(g, &b, CMD_GIT, s);
+    putstrkey(&w.json, "op", "overview");
+    putintkey(&w.json, "all", gp->allbranches ? 1 : 0);
+    if (gp->filter[0]) {
+        putstrkey(&w.json, "filter", Str{(u8 *)gp->filter, (iz)__builtin_strlen(gp->filter)});
+    }
+    gp->overview_id = g->nextid;
+    gp->stale       = 0;
+    cmdsend(g, &w, a);
+}
+
+static void gitpaneldiffask(Gui *g, GuiSession *s, Str path, Str oid, b32 staged, b32 untracked)
+{
+    GitPanel *gp = &g->gitp;
+    if (!s || s->gone || !hostcap(s->host, "git") || !hostlive(g, s)) {
+        return;
+    }
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 256 + path.len + oid.len);
+    EvOut w = cmdopen(g, &b, CMD_GIT, s);
+    putstrkey(&w.json, "op", "diff");
+    if (path.len)  putstrkey(&w.json, "path", path);
+    if (oid.len)   putstrkey(&w.json, "oid", oid);
+    if (staged)    putintkey(&w.json, "staged", 1);
+    if (untracked) putintkey(&w.json, "untracked", 1);
+    gp->diff_id = g->nextid;
+    cmdsend(g, &w, a);
+}
+
+static void gitpaneldetailask(Gui *g, GuiSession *s, Str oid)
+{
+    GitPanel *gp = &g->gitp;
+    if (!s || s->gone || !oid.len || !hostcap(s->host, "git") || !hostlive(g, s)) {
+        return;
+    }
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 128 + oid.len);
+    EvOut w = cmdopen(g, &b, CMD_GIT, s);
+    putstrkey(&w.json, "op", "commit_detail");
+    putstrkey(&w.json, "oid", oid);
+    gp->detail_id = g->nextid;
+    cmdsend(g, &w, a);
+}
+
+static void gitpanelact(Gui *g, GuiSession *s, Str what, Str path = {}, Str ref = {},
+                        Str msg = {}, b32 flag = 0)
+{
+    GitPanel *gp = &g->gitp;
+    if (!s || s->gone || gp->act_id || !hostcap(s->host, "git") || !hostlive(g, s)) {
+        return;
+    }
+    gp->acterr = {};
+    gp->actmsg = {};
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 256 + path.len + ref.len + msg.len);
+    EvOut w = cmdopen(g, &b, CMD_GIT, s);
+    putstrkey(&w.json, "op", "act");
+    putstrkey(&w.json, "what", what);
+    if (path.len) putstrkey(&w.json, "path", path);
+    if (ref.len)  putstrkey(&w.json, "ref", ref);
+    if (msg.len)  putstrkey(&w.json, "msg", msg);
+    if (flag)     putintkey(&w.json, "flag", 1);
+    gp->act_id = g->nextid;
+    cmdsend(g, &w, a);
+}
+
 // The Permissions pane's (grants and grant)
 //
 // The permissions of the session shown, as its latest grants reply gave
@@ -7200,7 +7670,13 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
 
     case CMD_GIT:
         if (q.s) {
-            ongit(g, q.s, id, j, ok);
+            GitPanel *gp = &g->gitp;
+            if (id && (id==gp->overview_id || id==gp->diff_id ||
+                       id==gp->detail_id || id==gp->act_id)) {
+                ongitpanel(g, q.s, id, j, ok, err);
+            } else {
+                ongit(g, q.s, id, j, ok);
+            }
         } else if (id && id==g->wtp.id) {
             onwtprobe(g, j, ok, err);
         }
@@ -12587,8 +13063,13 @@ static void guigit(Gui *g)
     if (focused && !g->gitfocused) {
         guiofferask(g);  // the user's skills may have changed meanwhile
     }
-    g->gitfocused = focused;
-    g->gitpane    = pane;
+    b32         refocused = focused && !g->gitfocused;
+    g->gitfocused   = focused;
+    g->gitpane      = pane;
+    if (s && g->gitshown && (refocused || !g->gitpanelpane || g->gitp.s != s || g->gitp.stale)) {
+        gitpanelask(g, s);
+    }
+    g->gitpanelpane = g->gitshown;
     if (!s || s->gone || g->quitting || !hostcap(s->host, "git") || !hostlive(g, s)) {
         return;
     }
