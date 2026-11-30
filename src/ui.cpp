@@ -17160,6 +17160,8 @@ static u8 const bridgejs[] = {
 static char bridgepage[512];
 static char bridgemsg[256];
 static i64  bridgeopen;
+static Proc *bridgeproc;    // the process that runs it, this window's own
+static i64  bridgeseq;
 static b32  bridgestarted;  // this run has started it
 static b32  bridgeasked;    // ...once the configuration said to
 
@@ -17236,14 +17238,26 @@ static Str bridgestart(Gui *g, Arena a, Str page)
     Slice<Str> av = {};
     av = push(&a, av, Str("node"));
     av = push(&a, av, script);
-    // The home directory and the environment come first: the launch's
-    // scratch is the copy taken at the call, after them (as updrelaunch)
-    Str        cwd = userhome(g->os, &a);
-    Slice<Str> env = guienv(g, &a);
-    if (!os_launch(g->os, a, av, cwd, env, {}, 0)) {
+    // This window's own process, logged beside the bridge and stopped
+    // when the window goes: a bridge that outlived the program would hold
+    // its port against the next one, an update's say
+    Str        cwd     = userhome(g->os, &a);
+    Slice<Str> env     = guienv(g, &a);
+    Str        log     = join(&a, join(&a, g->statedir, "antigravity-bridge"),
+                              "bridge.log");
+    Spawn sp = {};
+    sp.argv     = av;
+    sp.cwd      = cwd;
+    sp.env      = env;
+    sp.outpath  = log;
+    sp.maxbytes = 1<<16;
+    sp.mbox     = g->edbox;
+    sp.id       = -((i64)1<<20) - (++bridgeseq);
+    bridgeproc  = os_spawn(g->os, &sp, a);
+    if (!bridgeproc) {
         copystr(bridgemsg, sizeof bridgemsg,
-                "the bridge did not start: it runs with node, which must be "
-                "on PATH");
+                concat(&a, "the bridge did not start: ",
+                       os_lasterr(g->os, &a)));
         return {};
     }
     bridgestarted = 1;
@@ -17253,6 +17267,18 @@ static Str bridgestart(Gui *g, Arena a, Str page)
         schedat(&g->sched, bridgeopen, DUE_APP);
     }
     return script;
+}
+
+// Stop the bridge: with this window, which owns it, so that the next one
+// (or the version an update brings) starts its own.
+static void bridgeclose(Gui *g)
+{
+    if (bridgeproc) {
+        os_kill(g->os, bridgeproc, 1);
+        os_procfree(g->os, bridgeproc);
+        bridgeproc = 0;
+    }
+    bridgestarted = 0;
 }
 
 // Whether the configuration has an endpoint of kind antigravity.

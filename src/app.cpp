@@ -9027,6 +9027,7 @@ static void editcancel(Gui *g, Arena scratch)
 }
 
 static b32 updexit(Gui *g, i64 id, i32 code);
+static void bridgeclose(Gui *g);
 
 // The editor's records: only its exit matters.
 static b32 drainedit(Gui *g)
@@ -33065,6 +33066,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         os_kill(os, g->proc, 1);
         os_procfree(os, g->proc);
     }
+    bridgeclose(g);  // the bridge runs for this window, not past it
     g->splitter.ClearFreeMemory();
     ImGui::DestroyContext();
     updrelaunch(g, g->frame);

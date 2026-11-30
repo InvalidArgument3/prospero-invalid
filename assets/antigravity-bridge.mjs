@@ -261,18 +261,18 @@ const send=document.getElementById('send'), code=document.getElementById('code')
       codewrap=document.getElementById('codewrap'), linkwrap=document.getElementById('linkwrap'),
       link=document.getElementById('link');
 async function poll(){const r=await (await fetch('/agy/login/log?i='+i)).json();
- if(r.lines.length){i=r.i;log.textContent+=r.lines.join('\n')+'\n';log.scrollTop=1e9;
-  for(const line of r.lines){const m=line.match(/https:\/\/\S+/);
+ if(r.lines.length){i=r.i;log.textContent+=r.lines.join('\\n')+'\\n';log.scrollTop=1e9;
+  for(const line of r.lines){const m=line.match(/https:\\/\\/\\S+/);
    if(m&&linkwrap.hidden){link.href=m[0];link.textContent=m[0];linkwrap.hidden=false;}}}
  if(r.done){status(); document.getElementById('go').disabled=false;codewrap.hidden=true;}
  else {codewrap.hidden=false;setTimeout(poll,800);}}
 document.getElementById('go').onclick=async()=>{log.textContent='';i=0;linkwrap.hidden=true;
  document.getElementById('go').disabled=true;
  const r=await (await fetch('/agy/login',{method:'POST'})).json(); if(r.err){log.textContent=r.err;document.getElementById('go').disabled=false;return;} poll();};
-send.onclick=async()=>{const v=code.value.trim(); if(!v){log.textContent+='paste the code first\n';return;}
+send.onclick=async()=>{const v=code.value.trim(); if(!v){log.textContent+='paste the code first\\n';return;}
  const r=await (await fetch('/agy/login/code',{method:'POST',headers:{'content-type':'application/json'},
   body:JSON.stringify({code:v})})).json();
- if(r.err){log.textContent+=r.err+'\n';return;} code.value='';log.textContent+='sent: waiting for agy...\n';};
+ if(r.err){log.textContent+=r.err+'\\n';return;} code.value='';log.textContent+='sent: waiting for agy...\\n';};
 status();
 </script>`;
 
