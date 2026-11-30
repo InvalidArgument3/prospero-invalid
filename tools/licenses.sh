@@ -36,6 +36,7 @@ if [ "$gui" = gui ]; then
     cp "$src/deps/imgui/LICENSE.txt" "$out/imgui.txt"
     cp "$src/deps/md4c/LICENSE.md" "$out/md4c.txt"
     cp "$src/assets/FONTS" "$out/fonts.txt"
+    cp "$src/assets/antigravity-bridge.LICENSE" "$out/antigravity-bridge.txt"
     # The built-in model's code derives from gemma4.c (MIT), whose notice
     # ends gemma.cpp
     sed -n '/^\/\/ MIT License/,$s|^// \{0,1\}||p' "$src/src/gemma.cpp" \

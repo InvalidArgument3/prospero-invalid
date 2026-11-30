@@ -570,9 +570,9 @@ static CfgKey cfgschema[] = {
      "Whether MCP servers are lazy, unless their section says: started only "
      "once the agent opens one (open_mcp_server)"},
     {"tools", "antigravity_bridge", CFG_STRING, "", {}, {}, "tools",
-     "The antigravity-bridge checkout's folder, holding src/acp-server.mjs: "
-     "an antigravity endpoint's pane starts the bridge from there, which is "
-     "not part of Prospero"},
+     "A checkout of the antigravity bridge, its folder holding "
+     "src/acp-server.mjs, to run instead of the one built into Prospero; "
+     "empty for the built-in one, which runs in the state directory"},
 
     {"shell", "program", CFG_STRING, "", {}, {}, "shell",
      "Its executable, by its path (~/ the home directory) or its name on "
