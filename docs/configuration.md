@@ -208,9 +208,11 @@ in the session's own directory, and Prospero talks to it as an
 OpenAI-format endpoint. The agent in that session is agy: it reads and
 writes the files, runs its commands, and reports back, so Prospero's
 own tools and approvals do not apply there. The bridge is not part of
-Prospero: it must be running already, and the pane's Sign in or set up
-opens its page, so a page that does not load means it is not there. Its
-URL is filled in:
+Prospero: set `[tools] antigravity_bridge` to an antigravity-bridge
+checkout's folder (its `src/acp-server.mjs` is the server), and the
+pane's Start the bridge and sign in runs it, detached, and opens its
+page. Started otherwise, the page's not loading means it is not there.
+Its URL is filled in:
 
     [endpoint antigravity]
     kind = antigravity

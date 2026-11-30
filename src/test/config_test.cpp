@@ -1198,6 +1198,7 @@ static void testcfgjson(Test *t)
         "tools//turn_budget=0*\n"
         "tools//task_budget=200*\n"
         "tools//mcp_lazy=false*\n"
+        "tools//antigravity_bridge=*\n"
         "instructions//files=AGENTS.md CLAUDE.md*\n"
         "plan//prompt=*\n"
         "plan//prompt_file=*\n"

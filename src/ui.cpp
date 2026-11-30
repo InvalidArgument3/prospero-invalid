@@ -54,6 +54,16 @@ static char *cstr0(Arena *a, Str s)  // null-terminated copy for ImGui
     return r;
 }
 
+// A copy of s in a fixed buffer, cut to fit and ended.
+static void copystr(char *to, iz cap, Str s)
+{
+    iz n = s.len < cap-1 ? s.len : cap-1;
+    if (n) {
+        memcpy(to, s.data, (size_t)n);
+    }
+    to[n] = 0;
+}
+
 static void text(Str s)
 {
     ImGui::TextUnformatted(s.cdata, s.cdata+s.len);
@@ -17131,6 +17141,53 @@ static void drawmcp(Gui *g, Arena a, Str name)
 
 static void drawgoogleusage(Gui *g, Arena a);
 
+// The bridge Prospero started for an antigravity endpoint: its page
+// opens a moment later, once node has had time to listen, and what went
+// wrong if it could not be started.
+static char bridgepage[512];
+static char bridgemsg[256];
+static i64  bridgeopen;
+
+static void bridgekick(Gui *g, Arena a)
+{
+    if (bridgeopen && g->sched.now >= bridgeopen) {
+        bridgeopen = 0;
+        os_guiopenurl(g->os, a, Str{(u8 *)bridgepage,
+                                    (iz)strnlen(bridgepage, sizeof bridgepage)});
+    }
+}
+
+// Run the bridge, detached, from its checkout: node src/acp-server.mjs
+// in [tools] antigravity_bridge. Nothing keeps its output, so a bridge
+// that cannot start says why only when run in a terminal.
+static void bridgestart(Gui *g, Arena a, Str dir, Str page)
+{
+    bridgemsg[0] = 0;
+    bridgeopen   = 0;
+    Str  script  = join(&a, join(&a, dir, "src"), "acp-server.mjs");
+    Stat st      = os_stat(g->os, a, script);
+    if (st.type != STAT_FILE) {
+        copystr(bridgemsg, sizeof bridgemsg,
+                concat(&a, concat(&a, "there is no ", script),
+                       ", so [tools] antigravity_bridge is not the "
+                       "bridge's folder"));
+        return;
+    }
+    Slice<Str> av = {};
+    av = push(&a, av, Str("node"));
+    av = push(&a, av, script);
+    Slice<Str> env = guienv(g, &a);
+    if (!os_launch(g->os, a, av, dir, env, {}, 0)) {
+        copystr(bridgemsg, sizeof bridgemsg,
+                "the bridge did not start: run node src/acp-server.mjs in "
+                "its folder to see why");
+        return;
+    }
+    copystr(bridgepage, sizeof bridgepage, page);
+    bridgeopen = g->sched.now + 1500000;
+    schedat(&g->sched, bridgeopen, DUE_APP);
+}
+
 // An antigravity endpoint's sign-in: agy keeps its own Google account,
 // and the bridge beside the endpoint has a page for it.
 static void drawantigravity(Gui *g, Arena a, Str name)
@@ -17140,24 +17197,51 @@ static void drawantigravity(Gui *g, Arena a, Str name)
         url = "http://127.0.0.1:17843/v1";
     }
     Str page = concat(&a, url, "/login");
+    Str dir  = trim(cfgrowval(g, "tools", Str{}, "antigravity_bridge"));
+    if (dir.len && dir[0]=='~' && (dir.len==1 || dir[1]=='/' || dir[1]=='\\')) {
+        dir = concat(&a, userhome(g->os, &a), cuthead(dir, 1));
+    }
     ImGui::PushTextWrapPos(0);
     ImGui::TextDisabled("Signed in through the Antigravity CLI, agy, which "
                         "keeps its own Google account: set it up or sign in "
                         "on its page.");
-    // The bridge is not Prospero's, and nothing here starts it: say where
-    // it is, so that a page that does not answer is explicable
-    ImGui::TextDisabled("The bridge is not part of Prospero, and must be "
-                        "running at %s: it runs agy in each session's "
-                        "directory. If the page does not load, it is not "
-                        "running.", cstr0(&a, url));
+    // The bridge is not Prospero's: say where it is, or where the
+    // setting that names it is, so that a page that does not answer is
+    // explicable
+    if (dir.len) {
+        ImGui::TextDisabled("The bridge is not part of Prospero: %s is "
+                            "[tools] antigravity_bridge, and the button runs "
+                            "node src/acp-server.mjs there, which runs agy in "
+                            "each session's directory.", cstr0(&a, dir));
+    } else {
+        ImGui::TextDisabled("The bridge is not part of Prospero, and must be "
+                            "running at %s: it runs agy in each session's "
+                            "directory. Set [tools] antigravity_bridge to an "
+                            "antigravity-bridge checkout to start it from "
+                            "here.", cstr0(&a, url));
+    }
+    if (bridgemsg[0]) {
+        ImGui::PushStyleColor(ImGuiCol_Text, g->pal->bad);
+        ImGui::TextWrapped("%s", bridgemsg);
+        ImGui::PopStyleColor();
+    }
     ImGui::PopTextWrapPos();
-    b32 in = ImGui::SmallButton("Sign in or set up...");
+    b32 in = ImGui::SmallButton(dir.len ? "Start the bridge and sign in..."
+                                       : "Sign in or set up...");
     itemnamed(g, concat(&a, "endpoint signin ", name));
-    itemtip("Opens the local bridge's page, which shows agy's version and "
-            "whether it is signed in, with a Sign in with Google button: "
-            "agy acp --login, in the browser");
+    itemtip(dir.len ? "Runs node src/acp-server.mjs in [tools] "
+                      "antigravity_bridge, detached, then opens the bridge's "
+                      "page, which shows whether agy is signed in and signs "
+                      "it in: agy acp --login, in the browser"
+                    : "Opens the local bridge's page, which shows agy's "
+                      "version and whether it is signed in, with a Sign in "
+                      "with Google button: agy acp --login, in the browser");
     if (in) {
-        os_guiopenurl(g->os, a, page);
+        if (dir.len) {
+            bridgestart(g, a, dir, page);
+        } else {
+            os_guiopenurl(g->os, a, page);
+        }
     }
     drawgoogleusage(g, a);
 }
@@ -20071,15 +20155,6 @@ static i64 updbuild(Str t)
     return -1;
 }
 
-static void updcopystr(char *to, iz cap, Str s)
-{
-    iz n = s.len < cap-1 ? s.len : cap-1;
-    if (n) {
-        memcpy(to, s.data, (size_t)n);
-    }
-    to[n] = 0;
-}
-
 static void updclearproc(Gui *g)
 {
     if (upd.proc) {
@@ -20164,7 +20239,7 @@ static void updstart(Gui *g, Arena *a, b32 manual)
     if (manual) {
         upd.st   = APPUPD_FAILED;
         upd.open = 1;
-        updcopystr(upd.msg, sizeof(upd.msg), "auto-update is not supported on this platform");
+        copystr(upd.msg, sizeof(upd.msg), "auto-update is not supported on this platform");
     }
     return;
 #else
@@ -20194,7 +20269,7 @@ static void updstart(Gui *g, Arena *a, b32 manual)
     if (!upd.proc) {
         upd.st = manual ? APPUPD_FAILED : APPUPD_IDLE;
         upd.open = manual;
-        updcopystr(upd.msg, sizeof(upd.msg), concat(a, "cannot run curl: ", os_lasterr(g->os, a)));
+        copystr(upd.msg, sizeof(upd.msg), concat(a, "cannot run curl: ", os_lasterr(g->os, a)));
         return;
     }
     upd.procid = sp.id;
@@ -20211,7 +20286,7 @@ static void updoffer(Gui *g, Arena *a)
     if (r.err != READ_OK || !r.data.len) {
         upd.st   = upd.manual ? APPUPD_FAILED : APPUPD_IDLE;
         upd.open = upd.manual;
-        updcopystr(upd.msg, sizeof(upd.msg), "no release data received");
+        copystr(upd.msg, sizeof(upd.msg), "no release data received");
         return;
     }
     Json *j     = jsonparse(a, r.data).root;
@@ -20234,11 +20309,11 @@ static void updoffer(Gui *g, Arena *a)
     if (!best) {
         upd.st   = upd.manual ? APPUPD_FAILED : APPUPD_IDLE;
         upd.open = upd.manual;
-        updcopystr(upd.msg, sizeof(upd.msg), "no release in the answer");
+        copystr(upd.msg, sizeof(upd.msg), "no release in the answer");
         return;
     }
     Str tag = jsonstr(jsonget(best, "tag_name"));
-    updcopystr(upd.tag, sizeof(upd.tag), tag);
+    copystr(upd.tag, sizeof(upd.tag), tag);
     if (updbuild(tag) <= updbuild(Str(PROSPERO_DESCRIBE))) {
         upd.st   = upd.manual ? APPUPD_UPTODATE : APPUPD_IDLE;
         upd.open = upd.manual;
@@ -20254,10 +20329,10 @@ static void updoffer(Gui *g, Arena *a)
     if (!url.len) {
         upd.st   = upd.manual ? APPUPD_FAILED : APPUPD_IDLE;
         upd.open = upd.manual;
-        updcopystr(upd.msg, sizeof(upd.msg), "that release has no " UPD_ASSET);
+        copystr(upd.msg, sizeof(upd.msg), "that release has no " UPD_ASSET);
         return;
     }
-    updcopystr(upd.url, sizeof(upd.url), url);
+    copystr(upd.url, sizeof(upd.url), url);
     upd.st   = APPUPD_OFFERED;
     upd.open = 1;
 #endif
@@ -20286,7 +20361,7 @@ static void upddownload(Gui *g, Arena *a)
     if (!upd.proc) {
         upd.st   = APPUPD_FAILED;
         upd.open = 1;
-        updcopystr(upd.msg, sizeof(upd.msg), concat(a, "cannot run curl: ", os_lasterr(g->os, a)));
+        copystr(upd.msg, sizeof(upd.msg), concat(a, "cannot run curl: ", os_lasterr(g->os, a)));
         return;
     }
     upd.procid = sp.id;
@@ -20319,28 +20394,28 @@ static void updinstall(Gui *g, Arena *a)
     if (r.err != READ_OK || !okmagic) {
         upd.st   = APPUPD_FAILED;
         upd.open = 1;
-        updcopystr(upd.msg, sizeof(upd.msg), "the download is not a valid executable");
+        copystr(upd.msg, sizeof(upd.msg), "the download is not a valid executable");
         return;
     }
     os_remove(g->os, *a, old);
     if (!os_rename(g->os, *a, exe, old)) {
         upd.st   = APPUPD_FAILED;
         upd.open = 1;
-        updcopystr(upd.msg, sizeof(upd.msg), "cannot rename this exe aside");
+        copystr(upd.msg, sizeof(upd.msg), "cannot rename this exe aside");
         return;
     }
     if (!os_copyfile(g->os, *a, neu, exe)) {
         os_rename(g->os, *a, old, exe);
         upd.st   = APPUPD_FAILED;
         upd.open = 1;
-        updcopystr(upd.msg, sizeof(upd.msg), "cannot write the new exe");
+        copystr(upd.msg, sizeof(upd.msg), "cannot write the new exe");
         return;
     }
 #ifndef _WIN32
     chmod(cstr(a, exe), 0755);
 #endif
     os_remove(g->os, *a, neu);
-    updcopystr(upd.relaunch, sizeof(upd.relaunch), exe);
+    copystr(upd.relaunch, sizeof(upd.relaunch), exe);
     upd.st  = APPUPD_DONE;
     g->quit = 1;
 #endif
@@ -20394,7 +20469,7 @@ static void updtick(Gui *g, Arena *a)
             if (code != 0) {
                 if (upd.manual) {
                     Str log = concat(a, updpath(g, a, "releases.json"), ".log");
-                    updcopystr(upd.msg, sizeof(upd.msg),
+                    copystr(upd.msg, sizeof(upd.msg),
                                updlogmsg(g, a, log, "could not reach release server", code));
                     upd.st   = APPUPD_FAILED;
                     upd.open = 1;
@@ -20419,7 +20494,7 @@ static void updtick(Gui *g, Arena *a)
             updclearproc(g);
             if (code != 0) {
                 Str log = concat(a, updpath(g, a, UPD_NEW), ".log");
-                updcopystr(upd.msg, sizeof(upd.msg),
+                copystr(upd.msg, sizeof(upd.msg),
                            updlogmsg(g, a, log, "download failed", code));
                 upd.st   = APPUPD_FAILED;
                 upd.open = 1;
@@ -20849,7 +20924,7 @@ static void drawdialogs(Gui *g)
         }
         ImGui::EndPopup();
     }
-    { Arena ua = g->frame; updtick(g, &ua); updmodal(g, &ua); }
+    { Arena ua = g->frame; updtick(g, &ua); updmodal(g, &ua); bridgekick(g, ua); }
     drawnew(g);
     drawwt(g);
     drawmove(g);
