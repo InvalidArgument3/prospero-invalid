@@ -17146,7 +17146,30 @@ static void drawgoogleusage(Gui *g, Arena a);
 // wrong if it could not be started.
 static char bridgepage[512];
 static char bridgemsg[256];
+static char bridgebuf[1024];
 static i64  bridgeopen;
+
+// Where an antigravity-bridge checkout usually is: a folder named for it
+// under the home directory or one of its source folders. Null if none.
+static Str bridgefound(Gui *g, Arena *a)
+{
+    static char const *under[] = {"", "src", "repos", "Repositories"};
+    Str home = userhome(g->os, a);
+    for (iz i = 0; i < countof(under); i++) {
+        Str base = {};
+        if (under[i][0]) {
+            base = join(a, home, Str{(u8 *)under[i], (iz)__builtin_strlen(under[i])});
+        } else {
+            base = home;
+        }
+        Str dir    = join(a, base, Str("antigravity-bridge"));
+        Str script = join(a, join(a, dir, "src"), "acp-server.mjs");
+        if (os_stat(g->os, *a, script).type == STAT_FILE) {
+            return dir;
+        }
+    }
+    return {};
+}
 
 static void bridgekick(Gui *g, Arena a)
 {
@@ -17189,10 +17212,13 @@ static void bridgestart(Gui *g, Arena a, Str dir, Str page)
 }
 
 // An antigravity endpoint's sign-in: agy keeps its own Google account,
-// and the bridge beside the endpoint has a page for it.
+// and the bridge beside the endpoint has a page for it. The bridge is
+// not Prospero's, so this page is also where its checkout is named,
+// found, or set: set up here, then start it and sign in.
 static void drawantigravity(Gui *g, Arena a, Str name)
 {
-    Str url = cfgrowval(g, "endpoint", name, "url");
+    f32 sc   = g->scale;
+    Str url  = cfgrowval(g, "endpoint", name, "url");
     if (!url.len) {
         url = "http://127.0.0.1:17843/v1";
     }
@@ -17205,9 +17231,6 @@ static void drawantigravity(Gui *g, Arena a, Str name)
     ImGui::TextDisabled("Signed in through the Antigravity CLI, agy, which "
                         "keeps its own Google account: set it up or sign in "
                         "on its page.");
-    // The bridge is not Prospero's: say where it is, or where the
-    // setting that names it is, so that a page that does not answer is
-    // explicable
     if (dir.len) {
         ImGui::TextDisabled("The bridge is not part of Prospero: %s is "
                             "[tools] antigravity_bridge, and the button runs "
@@ -17216,9 +17239,10 @@ static void drawantigravity(Gui *g, Arena a, Str name)
     } else {
         ImGui::TextDisabled("The bridge is not part of Prospero, and must be "
                             "running at %s: it runs agy in each session's "
-                            "directory. Set [tools] antigravity_bridge to an "
-                            "antigravity-bridge checkout to start it from "
-                            "here.", cstr0(&a, url));
+                            "directory. Its checkout, antigravity-bridge, has "
+                            "src/acp-server.mjs: name it here to start it and "
+                            "sign in from this page.",
+                            cstr0(&a, url));
     }
     if (bridgemsg[0]) {
         ImGui::PushStyleColor(ImGuiCol_Text, g->pal->bad);
@@ -17226,21 +17250,64 @@ static void drawantigravity(Gui *g, Arena a, Str name)
         ImGui::PopStyleColor();
     }
     ImGui::PopTextWrapPos();
-    b32 in = ImGui::SmallButton(dir.len ? "Start the bridge and sign in..."
-                                       : "Sign in or set up...");
-    itemnamed(g, concat(&a, "endpoint signin ", name));
-    itemtip(dir.len ? "Runs node src/acp-server.mjs in [tools] "
-                      "antigravity_bridge, detached, then opens the bridge's "
-                      "page, which shows whether agy is signed in and signs "
-                      "it in: agy acp --login, in the browser"
-                    : "Opens the local bridge's page, which shows agy's "
-                      "version and whether it is signed in, with a Sign in "
-                      "with Google button: agy acp --login, in the browser");
-    if (in) {
-        if (dir.len) {
+    if (dir.len) {
+        b32 in = ImGui::SmallButton("Start the bridge and sign in...");
+        itemnamed(g, concat(&a, "endpoint signin ", name));
+        itemtip("Runs node src/acp-server.mjs in [tools] antigravity_bridge, "
+                "detached, then opens the bridge's page, which shows whether "
+                "agy is signed in and signs it in: agy acp --login, in the "
+                "browser");
+        ImGui::SameLine();
+        b32 again = ImGui::SmallButton("Change...");
+        itemnamed(g, concat(&a, "endpoint bridge change ", name));
+        itemtip("Name another antigravity-bridge checkout, or start the "
+                "bridge yourself");
+        if (in) {
             bridgestart(g, a, dir, page);
-        } else {
-            os_guiopenurl(g->os, a, page);
+        } else if (again) {
+            copystr(bridgebuf, sizeof bridgebuf, dir);
+            guiconfigset(g, "tools", Str{}, "antigravity_bridge", Str{});
+        }
+    } else {
+        if (!bridgebuf[0]) {
+            Str found = bridgefound(g, &a);
+            copystr(bridgebuf, sizeof bridgebuf,
+                    found.len ? found : Str("~/antigravity-bridge"));
+        }
+        ImGui::SetNextItemWidth(380*sc);
+        b32 enter = ImGui::InputTextWithHint("##bridge", "~/antigravity-bridge",
+                                            bridgebuf, sizeof bridgebuf,
+                                            ImGuiInputTextFlags_EnterReturnsTrue);
+        itemnamed(g, concat(&a, "endpoint bridge folder ", name));
+        itemtip("The antigravity-bridge checkout, the folder holding "
+                "src/acp-server.mjs, which node runs: git clone "
+                "https://git.ramshacklegame.com/InvalidMiscProjects/"
+                "antigravity-bridge.git");
+        ImGui::SameLine();
+        b32 setup = ImGui::SmallButton("Set up and sign in");
+        itemnamed(g, concat(&a, "endpoint setup ", name));
+        itemtip("Saves [tools] antigravity_bridge, runs the bridge's "
+                "src/acp-server.mjs with node, and opens its page");
+        if (setup || enter) {
+            Str want = trim(Str{(u8 *)bridgebuf,
+                                (iz)strnlen(bridgebuf, sizeof bridgebuf)});
+            Str full = want;
+            if (want.len && want[0]=='~' &&
+                    (want.len==1 || want[1]=='/' || want[1]=='\\')) {
+                full = concat(&a, userhome(g->os, &a), cuthead(want, 1));
+            }
+            Str script = join(&a, join(&a, full, "src"), "acp-server.mjs");
+            if (!full.len || os_stat(g->os, a, script).type != STAT_FILE) {
+                copystr(bridgemsg, sizeof bridgemsg,
+                        concat(&a, concat(&a, "no src/acp-server.mjs in ",
+                                          full.len ? full : Str("that folder")),
+                               ": name an antigravity-bridge checkout, as git "
+                               "clone https://git.ramshacklegame.com/"
+                               "InvalidMiscProjects/antigravity-bridge.git"));
+            } else {
+                guiconfigset(g, "tools", Str{}, "antigravity_bridge", want);
+                bridgestart(g, a, full, page);
+            }
         }
     }
     drawgoogleusage(g, a);
