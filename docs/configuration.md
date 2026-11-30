@@ -203,12 +203,14 @@ at your own risk. Prospero sends none of its own.
 
 `kind = antigravity` uses a Google AI Pro/Ultra subscription through
 Google's own Antigravity CLI, `agy`, over the Agent Client Protocol: a
-small local bridge (`tools/antigravity-bridge`, the ACP server on
-127.0.0.1:17843) runs `agy acp` in the session's own directory, and
-Prospero talks to it as an OpenAI-format endpoint. The agent in that
-session is agy: it reads and writes the files, runs its commands, and
-reports back, so Prospero's own tools and approvals do not apply there.
-The bridge must be running; it autostarts. Its URL is filled in:
+small local bridge (the ACP server on 127.0.0.1:17843) runs `agy acp`
+in the session's own directory, and Prospero talks to it as an
+OpenAI-format endpoint. The agent in that session is agy: it reads and
+writes the files, runs its commands, and reports back, so Prospero's
+own tools and approvals do not apply there. The bridge is not part of
+Prospero: it must be running already, and the pane's Sign in or set up
+opens its page, so a page that does not load means it is not there. Its
+URL is filled in:
 
     [endpoint antigravity]
     kind = antigravity

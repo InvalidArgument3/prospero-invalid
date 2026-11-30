@@ -17144,6 +17144,12 @@ static void drawantigravity(Gui *g, Arena a, Str name)
     ImGui::TextDisabled("Signed in through the Antigravity CLI, agy, which "
                         "keeps its own Google account: set it up or sign in "
                         "on its page.");
+    // The bridge is not Prospero's, and nothing here starts it: say where
+    // it is, so that a page that does not answer is explicable
+    ImGui::TextDisabled("The bridge is not part of Prospero, and must be "
+                        "running at %s: it runs agy in each session's "
+                        "directory. If the page does not load, it is not "
+                        "running.", cstr0(&a, url));
     ImGui::PopTextWrapPos();
     b32 in = ImGui::SmallButton("Sign in or set up...");
     itemnamed(g, concat(&a, "endpoint signin ", name));
