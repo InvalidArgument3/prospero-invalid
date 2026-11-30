@@ -17611,6 +17611,91 @@ static void drawgoogleusage(Gui *g, Arena a)
     }
 }
 
+struct BalanceSnap {
+    i64  at;
+    b32  ok;
+    b32  avail;
+    f64  total;
+    char currency[16];
+    char totalstr[32];
+    char granted[32];
+    char topped[32];
+};
+
+static BalanceSnap deepseekbal;
+
+static void readbalance(Gui *g, Arena a, BalanceSnap *b, Str file)
+{
+    i64 now = os_ticks(g->os);
+    if (b->at && now - b->at < 5*1000000) {
+        return;
+    }
+    b->at = now;
+    b->ok = 0;
+    Json *root = usagejson(g, a, file);
+    Json *d    = root ? jsonget(root, "data") : 0;
+    if (!d || d->type != JSON_OBJECT) {
+        return;
+    }
+    Str cur     = jsonstr(jsonget(d, "currency"));
+    Str total   = jsonstr(jsonget(d, "total"));
+    Str granted = jsonstr(jsonget(d, "granted"));
+    Str topped  = jsonstr(jsonget(d, "topped_up"));
+    if (!total.len) {
+        return;
+    }
+    b->avail = jsonflag(jsonget(d, "available"), 1);
+    snprintf(b->currency, sizeof(b->currency), "%.*s", (int)cur.len, cur.cdata);
+    snprintf(b->totalstr, sizeof(b->totalstr), "%.*s", (int)total.len, total.cdata);
+    snprintf(b->granted, sizeof(b->granted), "%.*s", (int)granted.len, granted.cdata);
+    snprintf(b->topped, sizeof(b->topped), "%.*s", (int)topped.len, topped.cdata);
+    b->total = strtod(b->totalstr, 0);
+    b->ok    = 1;
+}
+
+static void formatbalance(char *dst, iz cap, char const *cur, char const *amt)
+{
+    if (strcmp(cur, "USD") == 0) {
+        snprintf(dst, (size_t)cap, "$%s", amt);
+    } else if (strcmp(cur, "CNY") == 0) {
+        snprintf(dst, (size_t)cap, "\xc2\xa5%s", amt);
+    } else if (cur[0]) {
+        snprintf(dst, (size_t)cap, "%s %s", cur, amt);
+    } else {
+        snprintf(dst, (size_t)cap, "%s", amt);
+    }
+}
+
+static void drawbalancelines(Gui *g, BalanceSnap *b)
+{
+    char buf[64];
+    ImGui::TextDisabled("DeepSeek balance");
+    formatbalance(buf, sizeof(buf), b->currency, b->totalstr);
+    ImGui::Text("Total: %s", buf);
+    if (b->topped[0]) {
+        formatbalance(buf, sizeof(buf), b->currency, b->topped);
+        ImGui::TextDisabled("Topped up: %s", buf);
+    }
+    if (b->granted[0]) {
+        formatbalance(buf, sizeof(buf), b->currency, b->granted);
+        ImGui::TextDisabled("Granted: %s", buf);
+    }
+    if (!b->avail) {
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(g->pal->bad),
+                           "Balance unavailable");
+    }
+}
+
+// DeepSeek's balance, from deepseek.json.
+static void drawdeepseekbalance(Gui *g, Arena a)
+{
+    readbalance(g, a, &deepseekbal, "deepseek.json");
+    if (deepseekbal.ok) {
+        ImGui::Spacing();
+        drawbalancelines(g, &deepseekbal);
+    }
+}
+
 static Str sessproviderkind(Gui *g, GuiSession *s, View *v)
 {
     Str ep  = v->endpoint;  // URL when a turn has run, or empty
@@ -17661,7 +17746,10 @@ static Str sessproviderkind(Gui *g, GuiSession *s, View *v)
         if (sameurl(ep, epkindurl(EP_CLAUDE))) {
             return "claude";
         }
-        if (ep=="claude" || ep=="antigravity") {
+        if (sameurl(ep, epkindurl(EP_DEEPSEEK))) {
+            return "deepseek";
+        }
+        if (ep=="claude" || ep=="antigravity" || ep=="deepseek") {
             return ep;
         }
     }
@@ -17672,6 +17760,27 @@ static Str sessproviderkind(Gui *g, GuiSession *s, View *v)
 static b32 drawusagechip(Gui *g, Arena a, GuiSession *s, View *v)
 {
     Str kind = sessproviderkind(g, s, v);
+    if (kind == "deepseek") {
+        readbalance(g, a, &deepseekbal, "deepseek.json");
+        if (!deepseekbal.ok) {
+            return 0;
+        }
+        u32 col = !deepseekbal.avail || deepseekbal.total <= 0.5 ? g->pal->bad :
+                  deepseekbal.total < 2.0 ? g->pal->amber :
+                  ImGui::GetColorU32(ImGuiCol_TextDisabled);
+        char txt[64];
+        formatbalance(txt, sizeof(txt), deepseekbal.currency, deepseekbal.totalstr);
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushStyleColor(ImGuiCol_Text, col);
+        ImGui::TextUnformatted(txt);
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) {
+            ImGui::BeginTooltip();
+            drawbalancelines(g, &deepseekbal);
+            ImGui::EndTooltip();
+        }
+        return 1;
+    }
     UsageSnap  *u     = 0;
     char const *title = 0;
     if (kind == "claude") {
@@ -18051,6 +18160,8 @@ static void drawcfgpage(Gui *g, Arena scratch)
             drawsignin(g, a, name, epkind);
         } else if (epkind == "antigravity") {
             drawantigravity(g, a, name);
+        } else if (epkind == "deepseek") {
+            drawdeepseekbalance(g, a);
         } else if (epkind == "cursor") {
             ImGui::PushTextWrapPos(0);
             ImGui::TextDisabled("Cursor CLI (agent acp) over a local ACP bridge "

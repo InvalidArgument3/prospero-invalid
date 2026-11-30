@@ -1264,6 +1264,11 @@ struct Engine {
     i64         trashat;  // ticks: when the Trash is next purged (trashpurge)
     PrefillLine plines[16];  // prompt processing's lines, by endpoint and model
     u64         pserial;
+    i64         dsbalat;     // ticks: when DeepSeek's balance is next polled
+    u64         dsbalid;     // HTTP request id for /user/balance, 0 if none
+    EHttp      *dsbalhttp;
+    i32         dsbalst;
+    Buf         dsbalbody;
 };
 
 
@@ -5927,6 +5932,7 @@ static void cfgapply(Engine *e, Arena scratch)
     reconfigure(e, scratch);
     farreoffer(e, scratch);
     e->trashat = os_ticks(e->os);  // by trash_days as it is now
+    e->dsbalat = os_ticks(e->os);
     Buf   b(&scratch, 128);
     EvOut w = evbegin(&b, {}, 0, os_time(e->os), EV_CONFIG);
     putintkey(&w.json, "rev", e->cfg->rev);
@@ -18904,6 +18910,9 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
         lastactput(s, a, w.ts);
     }
     setstate(s, S_IDLE);
+    if (s->ep.kind == EP_DEEPSEEK && !s->ep.relay.len) {
+        s->e->dsbalat = os_ticks(s->e->os) + 2*(i64)SEC;
+    }
 
     // Steering that came too late becomes the next prompt. Not after a
     // Stop, which starts nothing: they wait for the next turn's end
@@ -28851,6 +28860,137 @@ static b32 onlister(Engine *e, Arena scratch, Record r)
     return 1;
 }
 
+static void dsbalwrite(Engine *e, Arena scratch, b32 avail, Str cur,
+                       Str total, Str granted, Str topped, Str err)
+{
+    Str dir = join(&scratch, e->statedir, "usage");
+    os_mkdirs(e->os, scratch, dir);
+    Buf     b(&scratch, 512);
+    JsonOut w = {&b};
+    putobject(&w);
+    putintkey(&w, "at", os_time(e->os));
+    putstrkey(&w, "err", err);
+    putkey(&w, "data");
+    if (err.len || !total.len) {
+        putnull(&w);
+    } else {
+        putobject(&w);
+        putkey(&w, "available");
+        putbool(&w, avail);
+        putstrkey(&w, "currency", cur);
+        putstrkey(&w, "total", total);
+        putstrkey(&w, "granted", granted);
+        putstrkey(&w, "topped_up", topped);
+        putend(&w);
+    }
+    putend(&w);
+    putbyte(&b, '\n');
+    os_write(e->os, scratch, join(&scratch, dir, "deepseek.json"), finish(&b));
+}
+
+// Poll DeepSeek's /user/balance for the first configured DeepSeek endpoint,
+// writing <state>/usage/deepseek.json for the GUI.
+static void dsbalpoll(Engine *e, Arena scratch)
+{
+    if (e->dsbalid) {
+        return;
+    }
+    Endpoint ep    = {};
+    b32      found = 0;
+    for (IniSection *s = inifirst(e->ini, "endpoint"); s; s = ininext(s)) {
+        Endpoint cand = {};
+        if (s->name.len && !parseurl(s->name).ok &&
+                endpointconf(e, &scratch, s->name, &cand) &&
+                cand.kind==EP_DEEPSEEK && !cand.relay.len &&
+                !cand.held && cand.key.len) {
+            ep    = cand;
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        e->dsbalat = 0;
+        return;
+    }
+    e->dsbalat = os_ticks(e->os) + 120*(i64)SEC;
+    HttpReq r  = {};
+    r.method    = "GET";
+    r.url       = epurl(&scratch, &ep, "user/balance");
+    r.headers   = authheaders(&scratch, &ep, "application/json", {});
+    r.connectms = ep.connectms;
+    r.readms    = 5000;
+    r.maxbytes  = 1 << 16;
+    r.mbox      = e->in;
+    r.id        = e->dsbalid = ++e->nextid;
+    e->dsbalst  = 0;
+    if (!e->dsbalbody.cap) {
+        e->dsbalbody = Buf(&e->perm, 1 << 12);
+    }
+    e->dsbalbody.len = 0;
+    e->dsbalhttp     = ehttp(e, &ep, &r, 0, 0, scratch);
+    if (!e->dsbalhttp) {
+        e->dsbalid = 0;
+    }
+}
+
+// A record of DeepSeek's /user/balance request. Returns 0 if it is not one.
+static b32 ondsbal(Engine *e, Arena scratch, Record r)
+{
+    if (!e->dsbalid || r.id!=e->dsbalid) {
+        return 0;
+    }
+    switch (r.type) {
+    case HTTP_HEAD:
+        e->dsbalst = get32(r.data);
+        break;
+    case HTTP_BODY: {
+        iz left = e->dsbalbody.cap - e->dsbalbody.len;
+        if (left > 0) {
+            Str s = r.data;
+            s.len = s.len < left ? s.len : left;
+            print(&e->dsbalbody, s);
+        }
+    } break;
+    case HTTP_DONE: {
+        ehttpfree(e, e->dsbalhttp);
+        e->dsbalhttp = 0;
+        e->dsbalid   = 0;
+        i32 err = get32(r.data);
+        if (err==HTTP_OK && e->dsbalst==200) {
+            Json *root = jsonparse(&scratch, finish(&e->dsbalbody)).root;
+            if (root && root->type==JSON_OBJECT) {
+                b32   avail = jsonflag(jsonget(root, "is_available"), 1);
+                Json *infos = jsonget(root, "balance_infos");
+                Json *pick  = 0;
+                for (Json *it = infos && infos->type==JSON_ARRAY ? infos->child : 0;
+                     it; it = it->next) {
+                    if (it->type != JSON_OBJECT) {
+                        continue;
+                    }
+                    if (!pick || jsonstr(jsonget(it, "currency"))=="USD") {
+                        pick = it;
+                        if (jsonstr(jsonget(it, "currency")) == "USD") {
+                            break;
+                        }
+                    }
+                }
+                if (pick) {
+                    dsbalwrite(e, scratch, avail,
+                               jsonstr(jsonget(pick, "currency")),
+                               jsonstr(jsonget(pick, "total_balance")),
+                               jsonstr(jsonget(pick, "granted_balance")),
+                               jsonstr(jsonget(pick, "topped_up_balance")),
+                               {});
+                }
+            }
+        } else if (e->dsbalst==401 || e->dsbalst==403) {
+            dsbalwrite(e, scratch, 0, {}, {}, {}, {}, "unauthorized");
+        }
+    } break;
+    }
+    return 1;
+}
+
 // Reply to the models commands whose time is up, cancelling what is
 // still under way.
 static void listertimeout(Engine *e, Arena scratch, i64 now)
@@ -29679,6 +29819,7 @@ static void onrecord(Engine *e, Arena scratch, Record r)
         return;
     } else if (onconfig(e, scratch, r) || onprobe(e, scratch, r) ||
                onctl(e, scratch, r) || onlister(e, scratch, r) ||
+               ondsbal(e, scratch, r) ||
                relayrecord(e, scratch, r) || termrecord(e, scratch, r)) {
         return;
     }
@@ -29905,6 +30046,7 @@ static void enginethread(void *arg)
     sweepremovals(e, newarena(e->scratch));
     sweepuploads(e, newarena(e->scratch));
     e->trashat = os_ticks(e->os);  // the Trash purged as it starts
+    e->dsbalat = os_ticks(e->os);
     farinit(e, newarena(e->scratch));
     e->wtdue = push(&e->perm, e->wtdue, Str{});  // left by an engine before
     wtend(e, {});  // and subagents' merged since
@@ -29918,6 +30060,7 @@ static void enginethread(void *arg)
         next = e->wtdue.len || e->wtgone.len ? now : next;
         next = e->wtends.len && e->wtendsat<next ? (e->wtendsat<now ? now : e->wtendsat) : next;
         next = !e->quitting && e->trashat<next ? e->trashat : next;
+        next = !e->quitting && e->dsbalat && e->dsbalat<next ? e->dsbalat : next;
         next = relaynext(e, now)<next ? relaynext(e, now) : next;
         next = termnext(e, now)<next ? termnext(e, now) : next;
         next = skillfetchnext(e)<next ? skillfetchnext(e) : next;
@@ -30008,6 +30151,9 @@ static void enginethread(void *arg)
             Slice<Str> gone = {};
             trashpurge(e, &t, trashdays(e)*DAY_MS, &gone);
             e->trashat = os_ticks(e->os) + TRASH_EVERY*(i64)MS;
+        }
+        if (e->dsbalat && os_ticks(e->os)>=e->dsbalat && !e->quitting) {
+            dsbalpoll(e, newarena(e->scratch));
         }
         b32 ends = e->wtends.len && os_ticks(e->os)>=e->wtendsat;
         b32 wtq  = e->quitting && wtquitting(e);  // merged trees still go
