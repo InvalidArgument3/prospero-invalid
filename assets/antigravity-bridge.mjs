@@ -171,7 +171,7 @@ function acpToolOutput(u) {
 }
 
 const TOKEN = path.join(os.homedir(), ".gemini", "jetski-standalone-oauth-token");
-let login = { proc: null, log: [], done: false, code: null };
+let login = { proc: null, log: [], done: false, code: null, opened: false };
 const stats = { since: Date.now(), requests: 0, models: {} };
 function noteStats(model, usage, ms) {
   const m = stats.models[model] || (stats.models[model] = { requests: 0, in: 0, out: 0, cached: 0, thinking: 0, ms: 0 });
@@ -202,12 +202,35 @@ function agyInfo() {
   return { path: AGY, exists, version, signedIn: fs.existsSync(TOKEN) };
 }
 
+// The Google page, in the browser of the machine the bridge runs on
+function openBrowser(url) {
+  const cmd  = process.platform === "darwin" ? "open"
+             : process.platform === "win32"  ? "cmd" : "xdg-open";
+  const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+  try {
+    const p = spawn(cmd, args, { stdio: "ignore", detached: true, windowsHide: true });
+    p.on("error", () => {});
+    p.unref();
+  } catch {}
+}
+
 function startLogin() {
   if (login.proc) return;
-  login = { proc: null, log: [], done: false, code: null };
-  const p = spawn(AGY, ["acp", "--login"], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  login = { proc: null, log: [], done: false, code: null, opened: false };
+  // stdin stays open: the code pasted on the page goes to agy through it
+  const p = spawn(AGY, ["acp", "--login"], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   login.proc = p;
-  const add = d => { for (const line of String(d).split(/\r?\n/)) if (line.trim()) login.log.push(line); };
+  const add = d => {
+    for (const line of String(d).split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      login.log.push(line);
+      const m = line.match(/https:\/\/\S+/);
+      if (m && !login.opened) {
+        login.opened = true;  // this machine's browser, where the sign-in happens
+        openBrowser(m[0]);
+      }
+    }
+  };
   p.stdout.setEncoding("utf8"); p.stderr.setEncoding("utf8");
   p.stdout.on("data", add); p.stderr.on("data", add);
   p.on("exit", code => { login.done = true; login.code = code; login.proc = null; });
@@ -217,11 +240,16 @@ function startLogin() {
 const LOGIN_PAGE = `<!doctype html><meta charset=utf-8><title>Antigravity sign-in</title>
 <style>body{font:15px/1.5 system-ui;background:#181a1f;color:#dfe3ea;max-width:720px;margin:40px auto;padding:0 16px}
 button{font:inherit;padding:8px 14px;border-radius:6px;border:1px solid #4a5160;background:#2a2f3a;color:inherit;cursor:pointer}
-pre{background:#11131a;padding:12px;border-radius:8px;min-height:80px;white-space:pre-wrap}</style>
+pre{background:#11131a;padding:12px;border-radius:8px;min-height:80px;white-space:pre-wrap}
+input{font:inherit;padding:8px 10px;border-radius:6px;border:1px solid #4a5160;background:#11131a;color:inherit;width:56%}
+a{color:#8ab4f8}</style>
 <h1>Antigravity CLI</h1>
 <p id=status>checking...</p>
 <p>Prospero uses Google's own <b>agy</b> for this endpoint. Signing in here signs in the CLI; the Google page opens in your browser.</p>
 <p><button id=go>Sign in with Google</button></p>
+<p id=linkwrap hidden><a id=link target=_blank rel=noreferrer></a></p>
+<p id=codewrap hidden><input id=code placeholder="the authorization code, or the URL you landed on">
+<button id=send>Finish sign-in</button></p>
 <pre id=log></pre>
 <script>
 const st=document.getElementById('status'), log=document.getElementById('log');
@@ -229,12 +257,22 @@ async function status(){const s=await (await fetch('/agy/status')).json();
  st.textContent = (s.exists? 'agy '+s.version+' at '+s.path : 'agy not found: install it from https://antigravity.google/download') +
    (s.signedIn? ' — signed in' : ' — not signed in yet');}
 let i=0;
+const send=document.getElementById('send'), code=document.getElementById('code'),
+      codewrap=document.getElementById('codewrap'), linkwrap=document.getElementById('linkwrap'),
+      link=document.getElementById('link');
 async function poll(){const r=await (await fetch('/agy/login/log?i='+i)).json();
- if(r.lines.length){i=r.i;log.textContent+=r.lines.join('\n')+'\n';log.scrollTop=1e9;}
- if(r.done){status(); document.getElementById('go').disabled=false;}
- else setTimeout(poll,800);}
-document.getElementById('go').onclick=async()=>{log.textContent='';i=0;document.getElementById('go').disabled=true;
+ if(r.lines.length){i=r.i;log.textContent+=r.lines.join('\n')+'\n';log.scrollTop=1e9;
+  for(const line of r.lines){const m=line.match(/https:\/\/\S+/);
+   if(m&&linkwrap.hidden){link.href=m[0];link.textContent=m[0];linkwrap.hidden=false;}}}
+ if(r.done){status(); document.getElementById('go').disabled=false;codewrap.hidden=true;}
+ else {codewrap.hidden=false;setTimeout(poll,800);}}
+document.getElementById('go').onclick=async()=>{log.textContent='';i=0;linkwrap.hidden=true;
+ document.getElementById('go').disabled=true;
  const r=await (await fetch('/agy/login',{method:'POST'})).json(); if(r.err){log.textContent=r.err;document.getElementById('go').disabled=false;return;} poll();};
+send.onclick=async()=>{const v=code.value.trim(); if(!v){log.textContent+='paste the code first\n';return;}
+ const r=await (await fetch('/agy/login/code',{method:'POST',headers:{'content-type':'application/json'},
+  body:JSON.stringify({code:v})})).json();
+ if(r.err){log.textContent+=r.err+'\n';return;} code.value='';log.textContent+='sent: waiting for agy...\n';};
 status();
 </script>`;
 
@@ -446,6 +484,24 @@ const server = http.createServer(async (req, res) => {
     startLogin();
     res.writeHead(200, { "content-type": "application/json" });
     return res.end(JSON.stringify({ started: true }));
+  }
+  if (req.method === "POST" && req.url === "/agy/login/code") {
+    let body = "";
+    req.on("data", d => body += d);
+    req.on("end", () => {
+      let code = "";
+      try { code = String(JSON.parse(body).code || "").trim(); } catch { code = String(body).trim(); }
+      res.writeHead(200, { "content-type": "application/json" });
+      if (!code) {
+        return res.end(JSON.stringify({ err: "paste the code, or the URL you landed on" }));
+      }
+      if (!login.proc || !login.proc.stdin || !login.proc.stdin.writable) {
+        return res.end(JSON.stringify({ err: "no sign-in in progress: press Sign in with Google first" }));
+      }
+      login.proc.stdin.write(code + "\n");
+      res.end(JSON.stringify({ ok: true }));
+    });
+    return;
   }
   if (req.method === "GET" && req.url.startsWith("/agy/login/log")) {
     const i = Number(new URL(req.url, "http://x").searchParams.get("i") || 0);
