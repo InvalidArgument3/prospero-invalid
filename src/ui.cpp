@@ -20956,11 +20956,18 @@ static void drawskillspane(Gui *g)
     Str hidden      = cfgrowval(g, "skills", Str{}, "hidden");
     b32 alloff      = cfgrowval(g, "skills", Str{}, "enabled") == "false";
 
-    // Top toolbar: search + actions
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 210*sc);
+    // Top toolbar: search + actions (wrap onto two lines in narrow panes)
+    ImGuiStyle &st   = ImGui::GetStyle();
+    f32         gap  = st.ItemSpacing.x;
+    f32         pad  = 2*st.FramePadding.x;
+    f32         btnw = ImGui::CalcTextSize("Open folder").x + pad +
+                       ImGui::CalcTextSize("MemPalace").x + pad + gap;
+    f32         avail = ImGui::GetContentRegionAvail().x;
+    b32         same  = avail - btnw - gap >= 140*sc;
+    ImGui::SetNextItemWidth(same ? avail - btnw - gap : -1.0f);
     ImGui::InputTextWithHint("##skillsearch", "Filter skills...", g->skillsearch,
                              sizeof(g->skillsearch));
-    ImGui::SameLine();
+    if (same) ImGui::SameLine();
     if (ImGui::SmallButton("Open folder")) {
         Str dir = join(&a, userhome(g->os, &a), ".config/prospero/skills");
         os_mkdirs(g->os, a, dir);
@@ -21098,12 +21105,9 @@ static void drawskillspane(Gui *g)
             ImGui::SameLine();
             ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(g->pal->amber), "hidden");
         }
-        ImGui::SameLine();
-        f32 rightx = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-        f32 bw = 210*sc;
-        if (rightx - bw > ImGui::GetCursorPosX()) {
-            ImGui::SetCursorPosX(rightx - bw);
-        }
+        // Action buttons on their own indented line so they never clip in narrow panes
+        ImGui::Indent();
+        b32 hasprev = 0;
         if (s && !r->disabled) {
             if (ImGui::SmallButton("Use")) {
                 Str cur = draftstr(s);
@@ -21111,8 +21115,9 @@ static void drawskillspane(Gui *g)
                 draftput(g, s, cur.len ? concat(&a, ins, cur) : ins);
                 setpane(g, PANE_PROMPT, 1);
             }
-            ImGui::SameLine();
+            hasprev = 1;
         }
+        if (hasprev) ImGui::SameLine();
         if (ImGui::SmallButton(r->disabled ? "Enable" : "Disable")) {
             Str next = wordtoggle(&a, disabled, r->name);
             guiconfigset(g, "skills", "", "disabled", next);
@@ -21138,12 +21143,11 @@ static void drawskillspane(Gui *g)
             }
         }
         if (r->desc.len) {
-            ImGui::Indent();
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             ImGui::TextWrapped("%s", cstr0(&a, r->desc));
             ImGui::PopStyleColor();
-            ImGui::Unindent();
         }
+        ImGui::Unindent();
         ImGui::Separator();
         ImGui::PopID();
     }
