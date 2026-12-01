@@ -1190,6 +1190,14 @@ struct FsEnv {
     iz   outmax;  // the longest record the frontend's mailbox takes
 };
 
+struct UsagePoll {
+    i64    at;      // ticks: when next polled, 0 if disabled
+    u64    id;      // HTTP request id in flight, 0 if none
+    EHttp *http;
+    i32    status;
+    Buf    body;
+};
+
 struct Engine {
     Os         *os;
     Arena       perm;
@@ -1264,11 +1272,8 @@ struct Engine {
     i64         trashat;  // ticks: when the Trash is next purged (trashpurge)
     PrefillLine plines[16];  // prompt processing's lines, by endpoint and model
     u64         pserial;
-    i64         dsbalat;     // ticks: when DeepSeek's balance is next polled
-    u64         dsbalid;     // HTTP request id for /user/balance, 0 if none
-    EHttp      *dsbalhttp;
-    i32         dsbalst;
-    Buf         dsbalbody;
+    UsagePoll   dsbal;       // DeepSeek /user/balance
+    UsagePoll   cgpusage;    // ChatGPT /backend-api/wham/usage
 };
 
 
@@ -5931,8 +5936,9 @@ static void cfgapply(Engine *e, Arena scratch)
 {
     reconfigure(e, scratch);
     farreoffer(e, scratch);
-    e->trashat = os_ticks(e->os);  // by trash_days as it is now
-    e->dsbalat = os_ticks(e->os);
+    e->trashat     = os_ticks(e->os);  // by trash_days as it is now
+    e->dsbal.at    = os_ticks(e->os);
+    e->cgpusage.at = os_ticks(e->os);
     Buf   b(&scratch, 128);
     EvOut w = evbegin(&b, {}, 0, os_time(e->os), EV_CONFIG);
     putintkey(&w.json, "rev", e->cfg->rev);
@@ -18910,8 +18916,12 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
         lastactput(s, a, w.ts);
     }
     setstate(s, S_IDLE);
-    if (s->ep.kind == EP_DEEPSEEK && !s->ep.relay.len) {
-        s->e->dsbalat = os_ticks(s->e->os) + 2*(i64)SEC;
+    if (!s->ep.relay.len) {
+        if (s->ep.kind == EP_DEEPSEEK) {
+            s->e->dsbal.at = os_ticks(s->e->os) + 2*(i64)SEC;
+        } else if (s->ep.kind == EP_CHATGPT) {
+            s->e->cgpusage.at = os_ticks(s->e->os) + 2*(i64)SEC;
+        }
     }
 
     // Steering that came too late becomes the next prompt. Not after a
@@ -28860,11 +28870,16 @@ static b32 onlister(Engine *e, Arena scratch, Record r)
     return 1;
 }
 
-static void dsbalwrite(Engine *e, Arena scratch, b32 avail, Str cur,
-                       Str total, Str granted, Str topped, Str err)
+static void usagewrite(Engine *e, Arena scratch, Str file, Str data)
 {
     Str dir = join(&scratch, e->statedir, "usage");
     os_mkdirs(e->os, scratch, dir);
+    os_write(e->os, scratch, join(&scratch, dir, file), data);
+}
+
+static void dsbalwrite(Engine *e, Arena scratch, b32 avail, Str cur,
+                       Str total, Str granted, Str topped, Str err)
+{
     Buf     b(&scratch, 512);
     JsonOut w = {&b};
     putobject(&w);
@@ -28885,14 +28900,96 @@ static void dsbalwrite(Engine *e, Arena scratch, b32 avail, Str cur,
     }
     putend(&w);
     putbyte(&b, '\n');
-    os_write(e->os, scratch, join(&scratch, dir, "deepseek.json"), finish(&b));
+    usagewrite(e, scratch, "deepseek.json", finish(&b));
 }
 
-// Poll DeepSeek's /user/balance for the first configured DeepSeek endpoint,
-// writing <state>/usage/deepseek.json for the GUI.
-static void dsbalpoll(Engine *e, Arena scratch)
+static Str iso8601utc(Arena *a, i64 sec)
 {
-    if (e->dsbalid) {
+    if (sec <= 0) {
+        return {};
+    }
+    Civil c = civil(sec * 1000);
+    Buf   b(a, 32);
+    print(&b, c.year);
+    putbyte(&b, '-');
+    if (c.month < 10) putbyte(&b, '0');
+    print(&b, c.month);
+    putbyte(&b, '-');
+    if (c.day < 10) putbyte(&b, '0');
+    print(&b, c.day);
+    putbyte(&b, 'T');
+    if (c.hour < 10) putbyte(&b, '0');
+    print(&b, c.hour);
+    putbyte(&b, ':');
+    if (c.min < 10) putbyte(&b, '0');
+    print(&b, c.min);
+    putbyte(&b, ':');
+    if (c.sec < 10) putbyte(&b, '0');
+    print(&b, c.sec);
+    putbyte(&b, 'Z');
+    return finish(&b);
+}
+
+static void cgpwinwrite(JsonOut *w, Arena scratch, i64 nows, Str key, Json *win)
+{
+    if (!win || win->type!=JSON_OBJECT) {
+        return;
+    }
+    f64 pct   = jsonfloat(jsonget(win, "used_percent"), 0);
+    i64 at    = jsonint(jsonget(win, "reset_at"), 0);
+    i64 after = jsonint(jsonget(win, "reset_after_seconds"), 0);
+    if (!at && after > 0) {
+        at = nows + after;
+    }
+    Str resets = iso8601utc(&scratch, at);
+    putkey(w, key);
+    putobject(w);
+    putkey(w, "pct");
+    putfloat(w, pct);
+    if (resets.len) {
+        putstrkey(w, "resets", resets);
+    }
+    putend(w);
+}
+
+static void cgpusagewrite(Engine *e, Arena scratch, Json *rl, Str err)
+{
+    Buf     b(&scratch, 512);
+    JsonOut w = {&b};
+    putobject(&w);
+    putintkey(&w, "at", os_time(e->os));
+    putstrkey(&w, "err", err);
+    putkey(&w, "data");
+    Json *pw = rl ? jsonget(rl, "primary_window") : 0;
+    Json *sw = rl ? jsonget(rl, "secondary_window") : 0;
+    if (err.len || !pw || pw->type!=JSON_OBJECT) {
+        putnull(&w);
+    } else {
+        i64 nows = os_time(e->os) / 1000;
+        putobject(&w);
+        cgpwinwrite(&w, scratch, nows, "five_hour", pw);
+        cgpwinwrite(&w, scratch, nows, "seven_day", sw);
+        putend(&w);
+    }
+    putend(&w);
+    putbyte(&b, '\n');
+    usagewrite(e, scratch, "chatgpt.json", finish(&b));
+}
+
+static Str cgpusageurl(Arena *a, Str base)
+{
+    iz i = find(base, "/backend-api/");
+    if (i >= 0) {
+        return concat(a, Str{base.data, i}, "/backend-api/wham/usage");
+    }
+    return apiurl(a, base, "wham/usage");
+}
+
+// Poll DeepSeek /user/balance or ChatGPT /backend-api/wham/usage for the
+// first matching configured endpoint, writing <state>/usage/<file>.
+static void usagepoll(Engine *e, Arena scratch, UsagePoll *p, i32 kind)
+{
+    if (p->id) {
         return;
     }
     Endpoint ep    = {};
@@ -28901,90 +28998,122 @@ static void dsbalpoll(Engine *e, Arena scratch)
         Endpoint cand = {};
         if (s->name.len && !parseurl(s->name).ok &&
                 endpointconf(e, &scratch, s->name, &cand) &&
-                cand.kind==EP_DEEPSEEK && !cand.relay.len &&
-                !cand.held && cand.key.len) {
+                cand.kind==kind && !cand.relay.len && !cand.held &&
+                (kind!=EP_DEEPSEEK || cand.key.len)) {
             ep    = cand;
             found = 1;
             break;
         }
     }
     if (!found) {
-        e->dsbalat = 0;
+        p->at = 0;
         return;
     }
-    e->dsbalat = os_ticks(e->os) + 120*(i64)SEC;
-    HttpReq r  = {};
+    Str headers = {};
+    if (kind == EP_CHATGPT) {
+        Str why = {};
+        i32 st  = epauth(e, &scratch, &ep, 0, &why);
+        if (st == EPAUTH_NONE) {
+            p->at = 0;
+            return;
+        }
+        if (st == EPAUTH_WAIT) {
+            p->at = os_ticks(e->os) + 5*(i64)SEC;
+            return;
+        }
+        headers = concat(&scratch, "Accept: application/json\r\n",
+                         chatgptheaders(e, &scratch, &ep, {}, 0));
+    } else {
+        headers = authheaders(&scratch, &ep, "application/json", {});
+    }
+    p->at = os_ticks(e->os) + 120*(i64)SEC;
+    HttpReq r   = {};
     r.method    = "GET";
-    r.url       = epurl(&scratch, &ep, "user/balance");
-    r.headers   = authheaders(&scratch, &ep, "application/json", {});
+    r.url       = kind==EP_CHATGPT ? cgpusageurl(&scratch, ep.url)
+                                   : epurl(&scratch, &ep, "user/balance");
+    r.headers   = headers;
     r.connectms = ep.connectms;
     r.readms    = 5000;
     r.maxbytes  = 1 << 16;
     r.mbox      = e->in;
-    r.id        = e->dsbalid = ++e->nextid;
-    e->dsbalst  = 0;
-    if (!e->dsbalbody.cap) {
-        e->dsbalbody = Buf(&e->perm, 1 << 12);
+    r.id        = p->id = ++e->nextid;
+    p->status   = 0;
+    if (!p->body.cap) {
+        p->body = Buf(&e->perm, 1 << 12);
     }
-    e->dsbalbody.len = 0;
-    e->dsbalhttp     = ehttp(e, &ep, &r, 0, 0, scratch);
-    if (!e->dsbalhttp) {
-        e->dsbalid = 0;
+    p->body.len = 0;
+    p->http     = ehttp(e, &ep, &r, 0, 0, scratch);
+    if (!p->http) {
+        p->id = 0;
     }
 }
 
-// A record of DeepSeek's /user/balance request. Returns 0 if it is not one.
-static b32 ondsbal(Engine *e, Arena scratch, Record r)
+// A record of a DeepSeek or ChatGPT usage poll. Returns 0 if it is not one.
+static b32 onusagepoll(Engine *e, Arena scratch, Record r)
 {
-    if (!e->dsbalid || r.id!=e->dsbalid) {
+    UsagePoll *p    = r.id && r.id==e->dsbal.id    ? &e->dsbal
+                    : r.id && r.id==e->cgpusage.id ? &e->cgpusage : 0;
+    if (!p) {
         return 0;
     }
+    b32 iscgp = p == &e->cgpusage;
     switch (r.type) {
     case HTTP_HEAD:
-        e->dsbalst = get32(r.data);
+        p->status = get32(r.data);
         break;
     case HTTP_BODY: {
-        iz left = e->dsbalbody.cap - e->dsbalbody.len;
+        iz left = p->body.cap - p->body.len;
         if (left > 0) {
             Str s = r.data;
             s.len = s.len < left ? s.len : left;
-            print(&e->dsbalbody, s);
+            print(&p->body, s);
         }
     } break;
     case HTTP_DONE: {
-        ehttpfree(e, e->dsbalhttp);
-        e->dsbalhttp = 0;
-        e->dsbalid   = 0;
+        ehttpfree(e, p->http);
+        p->http = 0;
+        p->id   = 0;
         i32 err = get32(r.data);
-        if (err==HTTP_OK && e->dsbalst==200) {
-            Json *root = jsonparse(&scratch, finish(&e->dsbalbody)).root;
+        if (err==HTTP_OK && p->status==200) {
+            Json *root = jsonparse(&scratch, finish(&p->body)).root;
             if (root && root->type==JSON_OBJECT) {
-                b32   avail = jsonflag(jsonget(root, "is_available"), 1);
-                Json *infos = jsonget(root, "balance_infos");
-                Json *pick  = 0;
-                for (Json *it = infos && infos->type==JSON_ARRAY ? infos->child : 0;
-                     it; it = it->next) {
-                    if (it->type != JSON_OBJECT) {
-                        continue;
+                if (iscgp) {
+                    Json *rl = jsonget(root, "rate_limit");
+                    if (rl && rl->type==JSON_OBJECT) {
+                        cgpusagewrite(e, scratch, rl, {});
                     }
-                    if (!pick || jsonstr(jsonget(it, "currency"))=="USD") {
-                        pick = it;
-                        if (jsonstr(jsonget(it, "currency")) == "USD") {
-                            break;
+                } else {
+                    b32   avail = jsonflag(jsonget(root, "is_available"), 1);
+                    Json *infos = jsonget(root, "balance_infos");
+                    Json *pick  = 0;
+                    for (Json *it = infos && infos->type==JSON_ARRAY ? infos->child : 0;
+                         it; it = it->next) {
+                        if (it->type != JSON_OBJECT) {
+                            continue;
+                        }
+                        if (!pick || jsonstr(jsonget(it, "currency"))=="USD") {
+                            pick = it;
+                            if (jsonstr(jsonget(it, "currency")) == "USD") {
+                                break;
+                            }
                         }
                     }
-                }
-                if (pick) {
-                    dsbalwrite(e, scratch, avail,
-                               jsonstr(jsonget(pick, "currency")),
-                               jsonstr(jsonget(pick, "total_balance")),
-                               jsonstr(jsonget(pick, "granted_balance")),
-                               jsonstr(jsonget(pick, "topped_up_balance")),
-                               {});
+                    if (pick) {
+                        dsbalwrite(e, scratch, avail,
+                                   jsonstr(jsonget(pick, "currency")),
+                                   jsonstr(jsonget(pick, "total_balance")),
+                                   jsonstr(jsonget(pick, "granted_balance")),
+                                   jsonstr(jsonget(pick, "topped_up_balance")),
+                                   {});
+                    }
                 }
             }
-        } else if (e->dsbalst==401 || e->dsbalst==403) {
-            dsbalwrite(e, scratch, 0, {}, {}, {}, {}, "unauthorized");
+        } else if (p->status==401 || p->status==403) {
+            if (iscgp) {
+                cgpusagewrite(e, scratch, 0, "unauthorized");
+            } else {
+                dsbalwrite(e, scratch, 0, {}, {}, {}, {}, "unauthorized");
+            }
         }
     } break;
     }
@@ -29819,7 +29948,7 @@ static void onrecord(Engine *e, Arena scratch, Record r)
         return;
     } else if (onconfig(e, scratch, r) || onprobe(e, scratch, r) ||
                onctl(e, scratch, r) || onlister(e, scratch, r) ||
-               ondsbal(e, scratch, r) ||
+               onusagepoll(e, scratch, r) ||
                relayrecord(e, scratch, r) || termrecord(e, scratch, r)) {
         return;
     }
@@ -30045,8 +30174,9 @@ static void enginethread(void *arg)
     cfgrefresh(e->cfg, newarena(e->scratch), 0);  // what loaded from a cache
     sweepremovals(e, newarena(e->scratch));
     sweepuploads(e, newarena(e->scratch));
-    e->trashat = os_ticks(e->os);  // the Trash purged as it starts
-    e->dsbalat = os_ticks(e->os);
+    e->trashat     = os_ticks(e->os);  // the Trash purged as it starts
+    e->dsbal.at    = os_ticks(e->os);
+    e->cgpusage.at = os_ticks(e->os);
     farinit(e, newarena(e->scratch));
     e->wtdue = push(&e->perm, e->wtdue, Str{});  // left by an engine before
     wtend(e, {});  // and subagents' merged since
@@ -30060,7 +30190,8 @@ static void enginethread(void *arg)
         next = e->wtdue.len || e->wtgone.len ? now : next;
         next = e->wtends.len && e->wtendsat<next ? (e->wtendsat<now ? now : e->wtendsat) : next;
         next = !e->quitting && e->trashat<next ? e->trashat : next;
-        next = !e->quitting && e->dsbalat && e->dsbalat<next ? e->dsbalat : next;
+        next = !e->quitting && e->dsbal.at && e->dsbal.at<next ? e->dsbal.at : next;
+        next = !e->quitting && e->cgpusage.at && e->cgpusage.at<next ? e->cgpusage.at : next;
         next = relaynext(e, now)<next ? relaynext(e, now) : next;
         next = termnext(e, now)<next ? termnext(e, now) : next;
         next = skillfetchnext(e)<next ? skillfetchnext(e) : next;
@@ -30152,8 +30283,11 @@ static void enginethread(void *arg)
             trashpurge(e, &t, trashdays(e)*DAY_MS, &gone);
             e->trashat = os_ticks(e->os) + TRASH_EVERY*(i64)MS;
         }
-        if (e->dsbalat && os_ticks(e->os)>=e->dsbalat && !e->quitting) {
-            dsbalpoll(e, newarena(e->scratch));
+        if (e->dsbal.at && os_ticks(e->os)>=e->dsbal.at && !e->quitting) {
+            usagepoll(e, newarena(e->scratch), &e->dsbal, EP_DEEPSEEK);
+        }
+        if (e->cgpusage.at && os_ticks(e->os)>=e->cgpusage.at && !e->quitting) {
+            usagepoll(e, newarena(e->scratch), &e->cgpusage, EP_CHATGPT);
         }
         b32 ends = e->wtends.len && os_ticks(e->os)>=e->wtendsat;
         b32 wtq  = e->quitting && wtquitting(e);  // merged trees still go

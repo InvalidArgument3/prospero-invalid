@@ -17464,6 +17464,7 @@ struct UsageSnap {
 
 static UsageSnap claudeusage;
 static UsageSnap googleusage;
+static UsageSnap chatgptusage;
 
 static void readusage(Gui *g, Arena a, UsageSnap *u, Str file, b32 single)
 {
@@ -17598,6 +17599,16 @@ static void drawclaudeusage(Gui *g, Arena a)
     if (claudeusage.ok) {
         ImGui::Spacing();
         drawusagebars(g, "Claude usage limits", &claudeusage, -1);
+    }
+}
+
+// ChatGPT's plan limits, from chatgpt.json.
+static void drawchatgptusage(Gui *g, Arena a)
+{
+    readusage(g, a, &chatgptusage, "chatgpt.json", 0);
+    if (chatgptusage.ok) {
+        ImGui::Spacing();
+        drawusagebars(g, "ChatGPT usage limits", &chatgptusage, -1);
     }
 }
 
@@ -17749,7 +17760,10 @@ static Str sessproviderkind(Gui *g, GuiSession *s, View *v)
         if (sameurl(ep, epkindurl(EP_DEEPSEEK))) {
             return "deepseek";
         }
-        if (ep=="claude" || ep=="antigravity" || ep=="deepseek") {
+        if (sameurl(ep, epkindurl(EP_CHATGPT))) {
+            return "chatgpt";
+        }
+        if (ep=="claude" || ep=="antigravity" || ep=="deepseek" || ep=="chatgpt") {
             return ep;
         }
     }
@@ -17787,6 +17801,10 @@ static b32 drawusagechip(Gui *g, Arena a, GuiSession *s, View *v)
         readusage(g, a, &claudeusage, "claude.json", 0);
         u     = &claudeusage;
         title = "Claude usage limits";
+    } else if (kind == "chatgpt") {
+        readusage(g, a, &chatgptusage, "chatgpt.json", 0);
+        u     = &chatgptusage;
+        title = "ChatGPT usage limits";
     } else if (kind == "antigravity") {
         readusage(g, a, &googleusage, "google.json", 1);
         u     = &googleusage;
@@ -17797,16 +17815,16 @@ static b32 drawusagechip(Gui *g, Arena a, GuiSession *s, View *v)
     if (!u->ok) {
         return 0;
     }
-    b32 isclaude = kind == "claude";
-    i32 pin      = isclaude ? -1 : usagematch(u, v->model.len ? v->model : s->model);
-    f32 hi       = pin >= 0 ? u->bars[pin].pct : u->bars[0].pct;
-    if (isclaude && u->nbars > 1 && u->bars[1].pct > hi) {
+    b32 iswin = kind=="claude" || kind=="chatgpt";
+    i32 pin   = iswin ? -1 : usagematch(u, v->model.len ? v->model : s->model);
+    f32 hi    = pin >= 0 ? u->bars[pin].pct : u->bars[0].pct;
+    if (iswin && u->nbars > 1 && u->bars[1].pct > hi) {
         hi = u->bars[1].pct;
     }
     u32 col = hi >= 90 ? g->pal->bad :
               hi >= 75 ? g->pal->amber : ImGui::GetColorU32(ImGuiCol_TextDisabled);
     char txt[32];
-    if (isclaude && u->nbars > 1) {
+    if (iswin && u->nbars > 1) {
         snprintf(txt, sizeof(txt), "%.0f%% / %.0f%%", u->bars[0].pct, u->bars[1].pct);
     } else {
         snprintf(txt, sizeof(txt), "%.0f%%", pin >= 0 ? u->bars[pin].pct : u->bars[0].pct);
@@ -18012,6 +18030,8 @@ static void drawsignin(Gui *g, Arena a, Str name, Str kind)
             os_guiopenurl(g->os, a, "http://127.0.0.1:17843/claude");
         }
         drawclaudeusage(g, a);
+    } else if (kind == "chatgpt" && signed_) {
+        drawchatgptusage(g, a);
     }
     if (g->mcpep && g->mcpname==name && kind=="claude" && !g->mcpcmd) {
         // Claude's page shows the code, for this to finish the sign-in
