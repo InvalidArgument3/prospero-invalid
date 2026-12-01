@@ -1807,6 +1807,8 @@ struct Gui {
     b32                jobsvisible;  // the Jobs window drew last frame
     b32                changesshown; // the Changes pane drew last frame
     b32                gitshown;     // the Git pane drew last frame
+    char               skillsearch[128];
+    i32                skillfilter;  // 0 all, 1 enabled, 2 disabled, 3 hidden
     b32                gitfocused;   // the window had the focus (guigit)
     b32                gitpane;      // and the Changes pane showed
     b32                gitpanelpane; // and the Git pane showed

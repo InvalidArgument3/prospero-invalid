@@ -11408,6 +11408,14 @@ static Skills sessskills(Session *s, Arena *a)
     Skills r = skillfind(s->e->os, a, skilldirs(s, a), s->te.windows);
     if (!s->projinstr && !skillbyname(r.list, skillbuiltin)) {
         r.list = push(a, r.list, helpskill(a));
+    }
+    if (!s->projinstr && !skillbyname(r.list, "mempalace")) {
+        r.list = push(a, r.list, mempalaceskill(a));
+    }
+    if (!s->projinstr && !skillbyname(r.list, "grill-me")) {
+        r.list = push(a, r.list, grillmeskill(a));
+    }
+    if (!s->projinstr) {
         sort(r.list.data, r.list.len, skillless, *a);
     }
     if (s->e->cfg->thin && !s->projinstr) {
@@ -11771,7 +11779,9 @@ static SkillUse skillinvoke(Session *s, Arena *a, Str name, Str args)
         r.err = concat(a, "no such skill: ", utf8head(name, SKILL_NAME));
         return r;
     } else if (k->builtin) {
-        r.text = skillprompt(a, k, builtinbody(s->e, a), args);
+        Str body = k->name==skillbuiltin ? builtinbody(s->e, a)
+                                         : builtinskillbody(a, k->name);
+        r.text = skillprompt(a, k, body, args);
         return r;
     }
     SkillCopy *c = k->peer ? skillcopyof(s, k->name) : 0;
@@ -20427,7 +20437,8 @@ static Str loadskillblocks(Session *s, Arena *a, Slice<Str> *loaded)
         } else if (k->peer) {
             why = "it is a copy from another computer, which a role cannot load";
         } else if (k->builtin) {
-            body = builtinbody(s->e, a);
+            body = k->name==skillbuiltin ? builtinbody(s->e, a)
+                                         : builtinskillbody(a, k->name);
         } else {
             SkillMeta m = skillload(s->e->os, a, k);
             why  = m.err;

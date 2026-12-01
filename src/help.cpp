@@ -80,6 +80,12 @@ static u8 const help13[] = {
 static u8 const helpskillbytes[] = {
     #embed "../assets/skills/prospero/SKILL.md"
 };
+static u8 const mempalaceskillbytes[] = {
+    #embed "../assets/skills/mempalace/SKILL.md"
+};
+static u8 const grillmeskillbytes[] = {
+    #embed "../assets/skills/grill-me/SKILL.md"
+};
 #ifdef __clang__
 #  pragma clang diagnostic pop
 #endif
@@ -372,7 +378,7 @@ static Slice<HelpHit> helpsearch(Arena *a, Str query, iz max)
 static Str viewnames[] = {
     "sessions", "transcript", "prompt", "todo", "plan", "changes", "jobs", "log",
     "terminal", "files", "hosts", "permissions", "settings", "help", "metrics",
-    "git",
+    "git", "skills",
 };
 
 // %XX as the byte it stands for, the rest as it is.
@@ -515,6 +521,37 @@ static Skill helpskill(Arena *a)
     k.desc    = skillcut(a, skilloneline(a, m.desc), SKILL_DESC);
     k.builtin = 1;
     return k;
+}
+
+static Skill makebuiltinskill(Arena *a, Str md)
+{
+    SkillMeta m = skillparse(a, md);
+    Skill     k = {};
+    k.name    = m.name;
+    k.desc    = skillcut(a, skilloneline(a, m.desc), SKILL_DESC);
+    k.builtin = 1;
+    return k;
+}
+
+static Skill mempalaceskill(Arena *a)
+{
+    return makebuiltinskill(a, {(u8 *)mempalaceskillbytes, countof(mempalaceskillbytes)});
+}
+
+static Skill grillmeskill(Arena *a)
+{
+    return makebuiltinskill(a, {(u8 *)grillmeskillbytes, countof(grillmeskillbytes)});
+}
+
+static Str builtinskillbody(Arena *a, Str name)
+{
+    if (name == "mempalace") {
+        return trim(skillparse(a, {(u8 *)mempalaceskillbytes, countof(mempalaceskillbytes)}).body);
+    }
+    if (name == "grill-me") {
+        return trim(skillparse(a, {(u8 *)grillmeskillbytes, countof(grillmeskillbytes)}).body);
+    }
+    return {};
 }
 
 // What the skill tells the agent of the engine serving it.

@@ -163,10 +163,23 @@ release:
   script:
     # The release, once (a rerun keeps the one made before)
     - |
+      prev=$(git describe --tags --abbrev=0 "${CI_COMMIT_TAG}^" 2>/dev/null || true)
+      if [ -n "$prev" ]; then
+        log=$(git log --no-merges --pretty=format:"- %s (%h)" "$prev..$CI_COMMIT_TAG" | head -n 40)
+      else
+        log=$(git log --no-merges -n 15 --pretty=format:"- %s (%h)" "$CI_COMMIT_TAG")
+      fi
+      desc="Prospero $V, built from $CI_COMMIT_SHA on this fork."
+      if [ -n "$log" ]; then
+        desc="$desc
+
+Changes:
+$log"
+      fi
       curl -sS --request POST --header "JOB-TOKEN: $CI_JOB_TOKEN" \
         --data-urlencode "name=Prospero $V (invalid)" \
         --data-urlencode "tag_name=$CI_COMMIT_TAG" \
-        --data-urlencode "description=Prospero $V, built from $CI_COMMIT_SHA on this fork. Upstream: https://github.com/skeeto/prospero" \
+        --data-urlencode "description=$desc" \
         "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases" >/dev/null || true
     # The assets: the two builds, from this pipeline's own artifacts
     - |

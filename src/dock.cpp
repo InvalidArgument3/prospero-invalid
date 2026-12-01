@@ -71,6 +71,7 @@ enum : i32 {
     PANE_HELP,
     PANE_METRICS,
     PANE_GIT,
+    PANE_SKILLS,
     PANE_COUNT,
 };
 static_assert(PANE_COUNT <= 32);  // as bits of a u32
@@ -78,7 +79,7 @@ static_assert(PANE_COUNT <= 32);  // as bits of a u32
 static char const *panenames[] = {
     "Sessions", "Transcript", "Prompt", "Todo", "Plan", "Changes", "Jobs", "Log",
     "Terminal", "Files", "Hosts", "Permissions", "Settings", "Help", "Metrics",
-    "Git",
+    "Git", "Skills",
 };
 static_assert(countof(panenames) == PANE_COUNT);
 
@@ -90,7 +91,7 @@ static_assert(countof(panenames) == PANE_COUNT);
 static b32 panehidden(i32 pane)
 {
     return pane==PANE_METRICS || pane==PANE_CHANGES || pane==PANE_GIT || pane==PANE_FILES ||
-           pane==PANE_PERMISSIONS;
+           pane==PANE_PERMISSIONS || pane==PANE_SKILLS;
 }
 
 #ifndef PROSPERO_DEVTOOLS
@@ -519,7 +520,7 @@ static DockLayout dockpreset(i32 preset)
         dockline(&l, "Tabs", "Prompt");
         docksplit(&l, DOCK_Y, 1 - LAYOUT_PLAN);
         dockline(&l, "Tabs", "*Jobs,Log,Help,Hosts");
-        dockline(&l, "Tabs", "*Plan,Terminal,Changes,Git,Files,Permissions");
+        dockline(&l, "Tabs", "*Plan,Terminal,Changes,Git,Skills,Files,Permissions");
         l.keep = extras | 1u<<PANE_FILES;
         break;
     case PRESET_COMPACT:
@@ -530,7 +531,7 @@ static DockLayout dockpreset(i32 preset)
         dockline(&l, "Tabs", "Sessions");
         dockline(&l, "Tabs", "*Todo,Jobs,Log");
         docksplit(&l, DOCK_Y, 1 - LAYOUT_PROMPT);
-        dockline(&l, "Center", "*Transcript,Plan,Changes,Git,Files,Permissions,Help,"
+        dockline(&l, "Center", "*Transcript,Plan,Changes,Git,Skills,Files,Permissions,Help,"
                                "Settings,Hosts");
         dockline(&l, "Tabs", "*Prompt,Terminal");
         l.keep = extras | 1u<<PANE_FILES;
@@ -538,7 +539,7 @@ static DockLayout dockpreset(i32 preset)
     case PRESET_FOCUS:
         dockline(&l, "Shown", "Transcript,Prompt,Todo,Plan");
         docksplit(&l, DOCK_Y, 1 - LAYOUT_PROMPT);
-        dockline(&l, "Center", "*Transcript,Todo,Plan,Changes,Git,Files,Permissions,"
+        dockline(&l, "Center", "*Transcript,Todo,Plan,Changes,Git,Skills,Files,Permissions,"
                                "Sessions,Jobs,Log,Help,Settings,Hosts");
         dockline(&l, "Tabs", "Prompt");
         dockline(&l, "TabBar", "Hidden");

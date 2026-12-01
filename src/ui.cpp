@@ -4095,7 +4095,8 @@ static void drawsessbar(Gui *g)
     char const *sl    = ICON_SHELL;      // Shell output
     char const *tl    = ICON_TOOLS;      // Tool output
     char const *rl    = ICON_LIGHTBULB;  // Reasoning
-    f32         rest  = (gw>0 ? gw + gap : 0) + 5*iconw() + 5*gap;
+    f32         skw   = ImGui::CalcTextSize("Skills").x + 2*st.FramePadding.x;
+    f32         rest  = (gw>0 ? gw + gap : 0) + 5*iconw() + skw + 6*gap;
     b32         lead  = 0;  // something on the line before the branch
     f32         right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - rest;
     if (sessparent(s).len || sessside(s).len) {
@@ -4205,6 +4206,16 @@ static void drawsessbar(Gui *g)
         }
         setpane(g, PANE_PERMISSIONS, !open);
     }
+    ImGui::SameLine();
+    b32 skopen = g->panes[PANE_SKILLS];
+    if (togglebutton(g, "Skills##bar", skopen)) {
+        if (!skopen) {
+            navjump(g);
+        }
+        setpane(g, PANE_SKILLS, !skopen);
+    }
+    itemnamed(g, "skills");
+    itemtip("Skills: browse, enable/disable, hide, or insert /skills");
     // Info opens a popup, not a toggle, filled while open: last, in the
     // corner, which the popup opens from
     ImGui::SameLine();
@@ -20334,6 +20345,7 @@ struct Upd {
     char  url[512];
     char  msg[256];
     char  relaunch[1024];
+    char  notes[16384];
 };
 static Upd upd;
 
@@ -20564,7 +20576,32 @@ static void updoffer(Gui *g, Arena *a)
     }
     Str tag = jsonstr(jsonget(best, "tag_name"));
     copystr(upd.tag, sizeof(upd.tag), tag);
-    if (updbuild(tag) <= updbuild(Str(PROSPERO_DESCRIBE))) {
+    upd.notes[0] = 0;
+    i64 curbuild = updbuild(Str(PROSPERO_DESCRIBE));
+    {
+        Buf nb(a, sizeof(upd.notes));
+        if (j && j->type == JSON_ARRAY) {
+            for (Json *it = j->child; it; it = it->next) {
+                if (it->type != JSON_OBJECT) continue;
+                Str t = jsonstr(jsonget(it, "tag_name"));
+                Str d = trim(jsonstr(jsonget(it, "description")));
+                if (!d.len) continue;
+                if (updbuild(tag) > curbuild ? updbuild(t) <= curbuild : it != best) {
+                    continue;
+                }
+                if (nb.len) print(&nb, "\n\n");
+                print(&nb, t);
+                print(&nb, "\n");
+                print(&nb, d);
+                if (nb.len >= (iz)sizeof(upd.notes) - 1) break;
+            }
+        } else {
+            Str d = trim(jsonstr(jsonget(best, "description")));
+            if (d.len) print(&nb, d);
+        }
+        copystr(upd.notes, sizeof(upd.notes), finish(&nb));
+    }
+    if (updbuild(tag) <= curbuild) {
         upd.st   = upd.manual ? APPUPD_UPTODATE : APPUPD_IDLE;
         upd.open = upd.manual;
         return;
@@ -20781,6 +20818,14 @@ static void updmodal(Gui *g, Arena *a)
         if (upd.tag[0]) {
             ImGui::TextDisabled("Latest: %s", upd.tag);
         }
+        if (upd.notes[0]) {
+            ImGui::Spacing();
+            ImGui::TextDisabled("Changelog");
+            if (ImGui::BeginChild("##upd_notes", v2(460*g->scale, 200*g->scale), ImGuiChildFlags_Borders)) {
+                ImGui::TextWrapped("%s", upd.notes);
+            }
+            ImGui::EndChild();
+        }
         ImGui::Spacing();
         if (ImGui::Button("Close", v2(100*g->scale, 0)) || ImGui::Shortcut(ImGuiKey_Escape)) {
             upd.st = APPUPD_IDLE;
@@ -20789,6 +20834,14 @@ static void updmodal(Gui *g, Arena *a)
     } else if (upd.st == APPUPD_OFFERED) {
         ImGui::Text("Prospero %s is available.", upd.tag);
         ImGui::TextDisabled("This is %s", PROSPERO_DESCRIBE);
+        if (upd.notes[0]) {
+            ImGui::Spacing();
+            ImGui::TextDisabled("Patch notes");
+            if (ImGui::BeginChild("##upd_notes", v2(460*g->scale, 220*g->scale), ImGuiChildFlags_Borders)) {
+                ImGui::TextWrapped("%s", upd.notes);
+            }
+            ImGui::EndChild();
+        }
         ImGui::Spacing();
         if (ImGui::Button("Download and restart", v2(180*g->scale, 0))) {
             upddownload(g, a);
@@ -20828,6 +20881,276 @@ static void updmodal(Gui *g, Arena *a)
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
+}
+
+static b32 wordhas(Str list, Str word)
+{
+    for (Str rest = list; rest.len;) {
+        rest = trimleft(rest);
+        iz i = 0;
+        while (i<rest.len && rest.data[i]!=' ' && rest.data[i]!='\t' &&
+               rest.data[i]!='\r' && rest.data[i]!='\n') {
+            i++;
+        }
+        if (i > 0 && Str{rest.data, i} == word) {
+            return 1;
+        }
+        rest = cuthead(rest, i);
+    }
+    return 0;
+}
+
+static Str wordtoggle(Arena *a, Str list, Str word)
+{
+    Buf b(a, list.len + word.len + 2);
+    b32 removed = 0;
+    for (Str rest = list; rest.len;) {
+        rest = trimleft(rest);
+        iz i = 0;
+        while (i<rest.len && rest.data[i]!=' ' && rest.data[i]!='\t' &&
+               rest.data[i]!='\r' && rest.data[i]!='\n') {
+            i++;
+        }
+        if (i > 0) {
+            Str w = {rest.data, i};
+            if (w == word) {
+                removed = 1;
+            } else {
+                if (b.len) putbyte(&b, ' ');
+                print(&b, w);
+            }
+        }
+        rest = cuthead(rest, i);
+    }
+    if (!removed) {
+        if (b.len) putbyte(&b, ' ');
+        print(&b, word);
+    }
+    return finish(&b);
+}
+
+static b32 strifind(Str hay, Str needle)
+{
+    if (!needle.len) return 1;
+    if (needle.len > hay.len) return 0;
+    for (iz i = 0; i <= hay.len - needle.len; i++) {
+        b32 eq = 1;
+        for (iz j = 0; j < needle.len; j++) {
+            u8 a = hay.data[i+j], b = needle.data[j];
+            if (a>='A' && a<='Z') a += 32;
+            if (b>='A' && b<='Z') b += 32;
+            if (a != b) { eq = 0; break; }
+        }
+        if (eq) return 1;
+    }
+    return 0;
+}
+
+static void drawskillspane(Gui *g)
+{
+    Arena       a   = g->frame;
+    f32         sc  = g->scale;
+    GuiSession *s   = g->sess;
+    View       *v   = g->view;
+    Str disabled    = cfgrowval(g, "skills", Str{}, "disabled");
+    Str hidden      = cfgrowval(g, "skills", Str{}, "hidden");
+    b32 alloff      = cfgrowval(g, "skills", Str{}, "enabled") == "false";
+
+    // Top toolbar: search + actions
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 210*sc);
+    ImGui::InputTextWithHint("##skillsearch", "Filter skills...", g->skillsearch,
+                             sizeof(g->skillsearch));
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Open folder")) {
+        Str dir = join(&a, userhome(g->os, &a), ".config/prospero/skills");
+        os_mkdirs(g->os, a, dir);
+        os_guiopenurl(g->os, a, dir);
+    }
+    itemtip("Open ~/.config/prospero/skills");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("MemPalace")) {
+        os_guiopenurl(g->os, a, "https://github.com/mempalace/mempalace");
+    }
+    itemtip("Open MemPalace on GitHub (https://github.com/mempalace/mempalace)");
+
+    // Filter pills
+    static char const *fnames[] = {"All", "Enabled", "Disabled", "Hidden"};
+    for (i32 i = 0; i < 4; i++) {
+        if (i) ImGui::SameLine();
+        if (togglebutton(g, fnames[i], g->skillfilter == i)) {
+            g->skillfilter = i;
+        }
+    }
+    if (alloff) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(g->pal->amber),
+                           "([skills] enabled = false)");
+    }
+    ImGui::Separator();
+
+    // Collect skills: from active session if available, else local scan
+    struct SkRow { Str name; Str desc; Str path; Str where; b32 hidden; b32 disabled; b32 builtin; };
+    Slice<SkRow> rows = {};
+    if (s && s->skills.len) {
+        for (iz i = 0; i < s->skills.len; i++) {
+            SkillItem *k = &s->skills[i];
+            SkRow r = {};
+            r.name     = k->name;
+            r.desc     = k->desc;
+            r.path     = k->path;
+            r.where    = v ? skillwhere(&a, s, v, k) : Str("Session");
+            r.hidden   = k->hidden || wordhas(hidden, k->name);
+            r.disabled = wordhas(disabled, k->name);
+            r.builtin  = !k->path.len;
+            rows = push(&a, rows, r);
+        }
+    } else {
+        Str home = userhome(g->os, &a);
+        Slice<SkillDir> dirs = {};
+        static Str const subs[] = {
+            ".config/prospero/skills", ".claude/skills", ".agents/skills",
+            ".cursor/skills", ".codex/skills",
+        };
+        for (iz i = 0; i < (iz)countof(subs); i++) {
+            SkillDir d = {};
+            d.path = join(&a, home, subs[i]);
+            dirs   = push(&a, dirs, d);
+        }
+        Skills found = skillfind(g->os, &a, dirs,
+                                 #ifdef _WIN32
+                                 1
+                                 #else
+                                 0
+                                 #endif
+                                 );
+        if (!skillbyname(found.list, skillbuiltin)) found.list = push(&a, found.list, helpskill(&a));
+        if (!skillbyname(found.list, "mempalace"))  found.list = push(&a, found.list, mempalaceskill(&a));
+        if (!skillbyname(found.list, "grill-me"))   found.list = push(&a, found.list, grillmeskill(&a));
+        sort(found.list.data, found.list.len, skillless, a);
+        for (iz i = 0; i < found.list.len; i++) {
+            Skill *k = &found.list[i];
+            SkRow r = {};
+            r.name     = k->name;
+            r.desc     = k->desc;
+            r.path     = k->path;
+            r.where    = k->builtin ? Str("Built-in") : parentdir(parentdir(k->path));
+            r.hidden   = k->hidden || wordhas(hidden, k->name);
+            r.disabled = wordhas(disabled, k->name);
+            r.builtin  = k->builtin;
+            rows = push(&a, rows, r);
+        }
+    }
+    // Also surface any disabled skills that aren't in the active list
+    for (Str rest = disabled; rest.len;) {
+        rest = trimleft(rest);
+        iz i = 0;
+        while (i<rest.len && rest.data[i]!=' ' && rest.data[i]!='\t' &&
+               rest.data[i]!='\r' && rest.data[i]!='\n') {
+            i++;
+        }
+        if (i > 0) {
+            Str w = {rest.data, i};
+            b32 have = 0;
+            for (iz j = 0; j < rows.len; j++) {
+                if (rows[j].name == w) { have = 1; break; }
+            }
+            if (!have) {
+                SkRow r = {};
+                r.name     = w;
+                r.desc     = "Disabled in [skills] disabled";
+                r.where    = "Disabled";
+                r.disabled = 1;
+                rows = push(&a, rows, r);
+            }
+        }
+        rest = cuthead(rest, i);
+    }
+
+    Str q = {(u8 *)g->skillsearch, (iz)strnlen(g->skillsearch, sizeof(g->skillsearch))};
+    ImGui::BeginChild("##skills_scroll", v2(0, 0), false);
+    i32 shown = 0;
+    for (iz i = 0; i < rows.len; i++) {
+        SkRow *r = &rows[i];
+        if (g->skillfilter == 1 && (r->disabled || r->hidden)) continue;
+        if (g->skillfilter == 2 && !r->disabled) continue;
+        if (g->skillfilter == 3 && !r->hidden) continue;
+        if (q.len && !strifind(r->name, q) && !strifind(r->desc, q) && !strifind(r->where, q)) {
+            continue;
+        }
+        shown++;
+        ImGui::PushID((int)i);
+        if (r->disabled) {
+            ImGui::TextDisabled("/%s", cstr0(&a, r->name));
+        } else {
+            ImGui::Text("/%s", cstr0(&a, r->name));
+        }
+        ImGui::SameLine();
+        if (r->builtin) {
+            ImGui::TextDisabled("[built-in]");
+        } else if (r->where.len) {
+            ImGui::TextDisabled("[%s]", cstr0(&a, r->where));
+        }
+        if (r->disabled) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(g->pal->bad), "disabled");
+        }
+        if (r->hidden) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(g->pal->amber), "hidden");
+        }
+        ImGui::SameLine();
+        f32 rightx = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+        f32 bw = 210*sc;
+        if (rightx - bw > ImGui::GetCursorPosX()) {
+            ImGui::SetCursorPosX(rightx - bw);
+        }
+        if (s && !r->disabled) {
+            if (ImGui::SmallButton("Use")) {
+                Str cur = draftstr(s);
+                Str ins = concat(&a, "/", concat(&a, r->name, " "));
+                draftput(g, s, cur.len ? concat(&a, ins, cur) : ins);
+                setpane(g, PANE_PROMPT, 1);
+            }
+            ImGui::SameLine();
+        }
+        if (ImGui::SmallButton(r->disabled ? "Enable" : "Disable")) {
+            Str next = wordtoggle(&a, disabled, r->name);
+            guiconfigset(g, "skills", "", "disabled", next);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton(r->hidden ? "Unhide" : "Hide")) {
+            Str next = wordtoggle(&a, hidden, r->name);
+            guiconfigset(g, "skills", "", "hidden", next);
+        }
+        if (r->path.len) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("File")) {
+                u64 uid = s && s->host && s->host->kind==GH_REMOTE ? s->host->uid : 0;
+                navjump(g);
+                filelinkgo(g, s, uid, r->path,
+                           s && s->host ? hostwin(s->host) :
+                           #ifdef _WIN32
+                           1
+                           #else
+                           0
+                           #endif
+                           , 0, 0, {});
+            }
+        }
+        if (r->desc.len) {
+            ImGui::Indent();
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("%s", cstr0(&a, r->desc));
+            ImGui::PopStyleColor();
+            ImGui::Unindent();
+        }
+        ImGui::Separator();
+        ImGui::PopID();
+    }
+    if (!shown) {
+        ImGui::TextDisabled("No skills match.");
+    }
+    ImGui::EndChild();
 }
 
 static void drawmenubar(Gui *g)
@@ -20905,6 +21228,11 @@ static void drawmenubar(Gui *g)
             ImGui::EndDisabled();
         }
         ImGui::Separator();
+        if (ImGui::MenuItem("Skills...")) {
+            navjump(g);
+            setpane(g, PANE_SKILLS, 1);
+        }
+        itemtip("Manage skills: enable/disable, hide from agent, or insert /skill");
         char const *setkey = cmdkey(g, &a, ",");  // before a is copied
         if (menuitem(g, a, "Settings...", {}, setkey)) {
             opensettings(g);
@@ -21488,6 +21816,17 @@ static void dockwindows(Gui *g)
         g->gitshown = beginpane(g, PANE_GIT);
         if (g->gitshown) {
             drawgit(g);
+        }
+        ImGui::End();
+    }
+    if (show[PANE_SKILLS]) {
+        near = saveddock("Changes");
+        near = near ? near : saveddock("Plan");
+        if (near) {
+            ImGui::SetNextWindowDockID(near, ImGuiCond_FirstUseEver);
+        }
+        if (beginpane(g, PANE_SKILLS)) {
+            drawskillspane(g);
         }
         ImGui::End();
     }
