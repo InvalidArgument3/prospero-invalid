@@ -171,10 +171,7 @@ release:
       fi
       desc="Prospero $V, built from $CI_COMMIT_SHA on this fork."
       if [ -n "$log" ]; then
-        desc="$desc
-
-Changes:
-$log"
+        desc=$(printf '%s\n\nChanges:\n%s' "$desc" "$log")
       fi
       curl -sS --request POST --header "JOB-TOKEN: $CI_JOB_TOKEN" \
         --data-urlencode "name=Prospero $V (invalid)" \
