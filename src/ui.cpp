@@ -17718,6 +17718,77 @@ static void drawdeepseekbalance(Gui *g, Arena a)
     }
 }
 
+struct OpenRouterSnap {
+    i64  at;
+    b32  ok;
+    b32  hasrem;
+    b32  haslim;
+    f64  limit;
+    f64  rem;
+    f64  usage;
+    f64  daily;
+    f64  weekly;
+    f64  monthly;
+    char reset[32];
+};
+
+static OpenRouterSnap openrouterusage;
+
+static void readopenrouter(Gui *g, Arena a, OpenRouterSnap *o, Str file)
+{
+    i64 now = os_ticks(g->os);
+    if (o->at && now - o->at < 5*1000000) {
+        return;
+    }
+    o->at = now;
+    o->ok = 0;
+    Json *root = usagejson(g, a, file);
+    Json *d    = root ? jsonget(root, "data") : 0;
+    if (!d || d->type != JSON_OBJECT) {
+        return;
+    }
+    Json *lim = jsonget(d, "limit");
+    Json *rem = jsonget(d, "remaining");
+    o->haslim  = lim && lim->type==JSON_NUMBER;
+    o->hasrem  = rem && rem->type==JSON_NUMBER;
+    o->limit   = o->haslim ? jsonfloat(lim, 0) : 0;
+    o->rem     = o->hasrem ? jsonfloat(rem, 0) : 0;
+    o->usage   = jsonfloat(jsonget(d, "usage"), 0);
+    o->daily   = jsonfloat(jsonget(d, "daily"), 0);
+    o->weekly  = jsonfloat(jsonget(d, "weekly"), 0);
+    o->monthly = jsonfloat(jsonget(d, "monthly"), 0);
+    Str reset  = jsonstr(jsonget(d, "reset"));
+    snprintf(o->reset, sizeof(o->reset), "%.*s", (int)reset.len, reset.cdata);
+    o->ok = 1;
+}
+
+static void drawopenrouterlines(OpenRouterSnap *o)
+{
+    ImGui::TextDisabled("OpenRouter usage");
+    if (o->hasrem) {
+        if (o->haslim) {
+            ImGui::Text("Remaining: $%.2f / $%.2f", o->rem, o->limit);
+        } else {
+            ImGui::Text("Remaining: $%.2f", o->rem);
+        }
+        if (o->reset[0]) {
+            ImGui::TextDisabled("Resets: %s", o->reset);
+        }
+    }
+    ImGui::TextDisabled("Today: $%.2f  Week: $%.2f  Month: $%.2f",
+                        o->daily, o->weekly, o->monthly);
+    ImGui::TextDisabled("All-time: $%.2f", o->usage);
+}
+
+static void drawopenrouterusage(Gui *g, Arena a)
+{
+    readopenrouter(g, a, &openrouterusage, "openrouter.json");
+    if (openrouterusage.ok) {
+        ImGui::Spacing();
+        drawopenrouterlines(&openrouterusage);
+    }
+}
+
 static Str sessproviderkind(Gui *g, GuiSession *s, View *v)
 {
     Str ep  = v->endpoint;  // URL when a turn has run, or empty
@@ -17774,7 +17845,10 @@ static Str sessproviderkind(Gui *g, GuiSession *s, View *v)
         if (sameurl(ep, epkindurl(EP_CHATGPT))) {
             return "chatgpt";
         }
-        if (ep=="claude" || ep=="antigravity" || ep=="deepseek" || ep=="chatgpt") {
+        if (sameurl(ep, epkindurl(EP_OPENROUTER))) {
+            return "openrouter";
+        }
+        if (ep=="claude" || ep=="antigravity" || ep=="deepseek" || ep=="chatgpt" || ep=="openrouter") {
             return ep;
         }
     }
@@ -17802,6 +17876,33 @@ static b32 drawusagechip(Gui *g, Arena a, GuiSession *s, View *v)
         if (ImGui::IsItemHovered()) {
             ImGui::BeginTooltip();
             drawbalancelines(g, &deepseekbal);
+            ImGui::EndTooltip();
+        }
+        return 1;
+    }
+    if (kind == "openrouter") {
+        readopenrouter(g, a, &openrouterusage, "openrouter.json");
+        if (!openrouterusage.ok) {
+            return 0;
+        }
+        u32 col = openrouterusage.hasrem
+                ? (openrouterusage.rem <= 0.5 ? g->pal->bad :
+                   openrouterusage.rem < 2.0  ? g->pal->amber :
+                   ImGui::GetColorU32(ImGuiCol_TextDisabled))
+                : ImGui::GetColorU32(ImGuiCol_TextDisabled);
+        char txt[64];
+        if (openrouterusage.hasrem) {
+            snprintf(txt, sizeof(txt), "$%.2f", openrouterusage.rem);
+        } else {
+            snprintf(txt, sizeof(txt), "$%.2f used", openrouterusage.usage);
+        }
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushStyleColor(ImGuiCol_Text, col);
+        ImGui::TextUnformatted(txt);
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) {
+            ImGui::BeginTooltip();
+            drawopenrouterlines(&openrouterusage);
             ImGui::EndTooltip();
         }
         return 1;
@@ -18193,6 +18294,8 @@ static void drawcfgpage(Gui *g, Arena scratch)
             drawantigravity(g, a, name);
         } else if (epkind == "deepseek") {
             drawdeepseekbalance(g, a);
+        } else if (epkind == "openrouter") {
+            drawopenrouterusage(g, a);
         } else if (epkind == "cursor") {
             ImGui::PushTextWrapPos(0);
             ImGui::TextDisabled("Cursor CLI (agent acp) over a local ACP bridge "

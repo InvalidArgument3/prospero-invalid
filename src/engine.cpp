@@ -1274,6 +1274,7 @@ struct Engine {
     u64         pserial;
     UsagePoll   dsbal;       // DeepSeek /user/balance
     UsagePoll   cgpusage;    // ChatGPT /backend-api/wham/usage
+    UsagePoll   orusage;     // OpenRouter /api/v1/key
 };
 
 
@@ -5939,6 +5940,7 @@ static void cfgapply(Engine *e, Arena scratch)
     e->trashat     = os_ticks(e->os);  // by trash_days as it is now
     e->dsbal.at    = os_ticks(e->os);
     e->cgpusage.at = os_ticks(e->os);
+    e->orusage.at  = os_ticks(e->os);
     Buf   b(&scratch, 128);
     EvOut w = evbegin(&b, {}, 0, os_time(e->os), EV_CONFIG);
     putintkey(&w.json, "rev", e->cfg->rev);
@@ -18931,6 +18933,8 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
             s->e->dsbal.at = os_ticks(s->e->os) + 2*(i64)SEC;
         } else if (s->ep.kind == EP_CHATGPT) {
             s->e->cgpusage.at = os_ticks(s->e->os) + 2*(i64)SEC;
+        } else if (s->ep.kind == EP_OPENROUTER) {
+            s->e->orusage.at = os_ticks(s->e->os) + 2*(i64)SEC;
         }
     }
 
@@ -28994,6 +28998,47 @@ static void cgpusagewrite(Engine *e, Arena scratch, Json *rl, Str err)
     usagewrite(e, scratch, "chatgpt.json", finish(&b));
 }
 
+static void orusagewrite(Engine *e, Arena scratch, Json *d, Str err)
+{
+    Buf     b(&scratch, 512);
+    JsonOut w = {&b};
+    putobject(&w);
+    putintkey(&w, "at", os_time(e->os));
+    putstrkey(&w, "err", err);
+    putkey(&w, "data");
+    if (err.len || !d || d->type!=JSON_OBJECT) {
+        putnull(&w);
+    } else {
+        putobject(&w);
+        Json *lim = jsonget(d, "limit");
+        Json *rem = jsonget(d, "limit_remaining");
+        if (lim && lim->type==JSON_NUMBER) {
+            putkey(&w, "limit");
+            putfloat(&w, jsonfloat(lim, 0));
+        }
+        if (rem && rem->type==JSON_NUMBER) {
+            putkey(&w, "remaining");
+            putfloat(&w, jsonfloat(rem, 0));
+        }
+        putkey(&w, "usage");
+        putfloat(&w, jsonfloat(jsonget(d, "usage"), 0));
+        putkey(&w, "daily");
+        putfloat(&w, jsonfloat(jsonget(d, "usage_daily"), 0));
+        putkey(&w, "weekly");
+        putfloat(&w, jsonfloat(jsonget(d, "usage_weekly"), 0));
+        putkey(&w, "monthly");
+        putfloat(&w, jsonfloat(jsonget(d, "usage_monthly"), 0));
+        Str reset = jsonstr(jsonget(d, "limit_reset"));
+        if (reset.len) {
+            putstrkey(&w, "reset", reset);
+        }
+        putend(&w);
+    }
+    putend(&w);
+    putbyte(&b, '\n');
+    usagewrite(e, scratch, "openrouter.json", finish(&b));
+}
+
 static Str cgpusageurl(Arena *a, Str base)
 {
     iz i = find(base, "/backend-api/");
@@ -29017,7 +29062,7 @@ static void usagepoll(Engine *e, Arena scratch, UsagePoll *p, i32 kind)
         if (s->name.len && !parseurl(s->name).ok &&
                 endpointconf(e, &scratch, s->name, &cand) &&
                 cand.kind==kind && !cand.relay.len && !cand.held &&
-                (kind!=EP_DEEPSEEK || cand.key.len)) {
+                ((kind!=EP_DEEPSEEK && kind!=EP_OPENROUTER) || cand.key.len)) {
             ep    = cand;
             found = 1;
             break;
@@ -29047,8 +29092,9 @@ static void usagepoll(Engine *e, Arena scratch, UsagePoll *p, i32 kind)
     p->at = os_ticks(e->os) + 120*(i64)SEC;
     HttpReq r   = {};
     r.method    = "GET";
-    r.url       = kind==EP_CHATGPT ? cgpusageurl(&scratch, ep.url)
-                                   : epurl(&scratch, &ep, "user/balance");
+    r.url       = kind==EP_CHATGPT    ? cgpusageurl(&scratch, ep.url)
+                : kind==EP_OPENROUTER ? epurl(&scratch, &ep, "key")
+                                      : epurl(&scratch, &ep, "user/balance");
     r.headers   = headers;
     r.connectms = ep.connectms;
     r.readms    = 5000;
@@ -29070,11 +29116,13 @@ static void usagepoll(Engine *e, Arena scratch, UsagePoll *p, i32 kind)
 static b32 onusagepoll(Engine *e, Arena scratch, Record r)
 {
     UsagePoll *p    = r.id && r.id==e->dsbal.id    ? &e->dsbal
-                    : r.id && r.id==e->cgpusage.id ? &e->cgpusage : 0;
+                    : r.id && r.id==e->cgpusage.id ? &e->cgpusage
+                    : r.id && r.id==e->orusage.id  ? &e->orusage : 0;
     if (!p) {
         return 0;
     }
     b32 iscgp = p == &e->cgpusage;
+    b32 isor  = p == &e->orusage;
     switch (r.type) {
     case HTTP_HEAD:
         p->status = get32(r.data);
@@ -29099,6 +29147,11 @@ static b32 onusagepoll(Engine *e, Arena scratch, Record r)
                     Json *rl = jsonget(root, "rate_limit");
                     if (rl && rl->type==JSON_OBJECT) {
                         cgpusagewrite(e, scratch, rl, {});
+                    }
+                } else if (isor) {
+                    Json *d = jsonget(root, "data");
+                    if (d && d->type==JSON_OBJECT) {
+                        orusagewrite(e, scratch, d, {});
                     }
                 } else {
                     b32   avail = jsonflag(jsonget(root, "is_available"), 1);
@@ -29129,6 +29182,8 @@ static b32 onusagepoll(Engine *e, Arena scratch, Record r)
         } else if (p->status==401 || p->status==403) {
             if (iscgp) {
                 cgpusagewrite(e, scratch, 0, "unauthorized");
+            } else if (isor) {
+                orusagewrite(e, scratch, 0, "unauthorized");
             } else {
                 dsbalwrite(e, scratch, 0, {}, {}, {}, {}, "unauthorized");
             }
@@ -30195,6 +30250,7 @@ static void enginethread(void *arg)
     e->trashat     = os_ticks(e->os);  // the Trash purged as it starts
     e->dsbal.at    = os_ticks(e->os);
     e->cgpusage.at = os_ticks(e->os);
+    e->orusage.at  = os_ticks(e->os);
     farinit(e, newarena(e->scratch));
     e->wtdue = push(&e->perm, e->wtdue, Str{});  // left by an engine before
     wtend(e, {});  // and subagents' merged since
@@ -30210,6 +30266,7 @@ static void enginethread(void *arg)
         next = !e->quitting && e->trashat<next ? e->trashat : next;
         next = !e->quitting && e->dsbal.at && e->dsbal.at<next ? e->dsbal.at : next;
         next = !e->quitting && e->cgpusage.at && e->cgpusage.at<next ? e->cgpusage.at : next;
+        next = !e->quitting && e->orusage.at && e->orusage.at<next ? e->orusage.at : next;
         next = relaynext(e, now)<next ? relaynext(e, now) : next;
         next = termnext(e, now)<next ? termnext(e, now) : next;
         next = skillfetchnext(e)<next ? skillfetchnext(e) : next;
@@ -30306,6 +30363,9 @@ static void enginethread(void *arg)
         }
         if (e->cgpusage.at && os_ticks(e->os)>=e->cgpusage.at && !e->quitting) {
             usagepoll(e, newarena(e->scratch), &e->cgpusage, EP_CHATGPT);
+        }
+        if (e->orusage.at && os_ticks(e->os)>=e->orusage.at && !e->quitting) {
+            usagepoll(e, newarena(e->scratch), &e->orusage, EP_OPENROUTER);
         }
         b32 ends = e->wtends.len && os_ticks(e->os)>=e->wtendsat;
         b32 wtq  = e->quitting && wtquitting(e);  // merged trees still go
