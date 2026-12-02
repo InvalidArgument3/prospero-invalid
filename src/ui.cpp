@@ -17721,6 +17721,10 @@ static void drawdeepseekbalance(Gui *g, Arena a)
 struct OpenRouterSnap {
     i64  at;
     b32  ok;
+    b32  hasbal;
+    f64  bal;
+    f64  credits;
+    f64  acctused;
     b32  hasrem;
     b32  haslim;
     f64  limit;
@@ -17740,8 +17744,23 @@ static void readopenrouter(Gui *g, Arena a, OpenRouterSnap *o, Str file)
     if (o->at && now - o->at < 5*1000000) {
         return;
     }
-    o->at = now;
-    o->ok = 0;
+    o->at     = now;
+    o->ok     = 0;
+    o->hasbal = 0;
+    o->hasrem = 0;
+    o->haslim = 0;
+    Json *croot = usagejson(g, a, "openrouter_credits.json");
+    Json *cd    = croot ? jsonget(croot, "data") : 0;
+    if (cd && cd->type==JSON_OBJECT) {
+        Json *jb = jsonget(cd, "balance");
+        if (jb && jb->type==JSON_NUMBER) {
+            o->hasbal   = 1;
+            o->bal      = jsonfloat(jb, 0);
+            o->credits  = jsonfloat(jsonget(cd, "total_credits"), 0);
+            o->acctused = jsonfloat(jsonget(cd, "total_usage"), 0);
+            o->ok       = 1;
+        }
+    }
     Json *root = usagejson(g, a, file);
     Json *d    = root ? jsonget(root, "data") : 0;
     if (!d || d->type != JSON_OBJECT) {
@@ -17764,12 +17783,16 @@ static void readopenrouter(Gui *g, Arena a, OpenRouterSnap *o, Str file)
 
 static void drawopenrouterlines(OpenRouterSnap *o)
 {
-    ImGui::TextDisabled("OpenRouter usage");
+    ImGui::TextDisabled("OpenRouter");
+    if (o->hasbal) {
+        ImGui::Text("Balance: $%.2f", o->bal);
+        ImGui::TextDisabled("Used $%.2f of $%.2f credits", o->acctused, o->credits);
+    }
     if (o->hasrem) {
         if (o->haslim) {
-            ImGui::Text("Remaining: $%.2f / $%.2f", o->rem, o->limit);
+            ImGui::TextDisabled("Key limit: $%.2f / $%.2f", o->rem, o->limit);
         } else {
-            ImGui::Text("Remaining: $%.2f", o->rem);
+            ImGui::TextDisabled("Key limit remaining: $%.2f", o->rem);
         }
         if (o->reset[0]) {
             ImGui::TextDisabled("Resets: %s", o->reset);
@@ -17777,7 +17800,7 @@ static void drawopenrouterlines(OpenRouterSnap *o)
     }
     ImGui::TextDisabled("Today: $%.2f  Week: $%.2f  Month: $%.2f",
                         o->daily, o->weekly, o->monthly);
-    ImGui::TextDisabled("All-time: $%.2f", o->usage);
+    ImGui::TextDisabled("Key all-time: $%.2f", o->usage);
 }
 
 static void drawopenrouterusage(Gui *g, Arena a)
@@ -17885,14 +17908,14 @@ static b32 drawusagechip(Gui *g, Arena a, GuiSession *s, View *v)
         if (!openrouterusage.ok) {
             return 0;
         }
-        u32 col = openrouterusage.hasrem
-                ? (openrouterusage.rem <= 0.5 ? g->pal->bad :
-                   openrouterusage.rem < 2.0  ? g->pal->amber :
+        u32 col = openrouterusage.hasbal
+                ? (openrouterusage.bal <= 0.5 ? g->pal->bad :
+                   openrouterusage.bal < 2.0  ? g->pal->amber :
                    ImGui::GetColorU32(ImGuiCol_TextDisabled))
                 : ImGui::GetColorU32(ImGuiCol_TextDisabled);
         char txt[64];
-        if (openrouterusage.hasrem) {
-            snprintf(txt, sizeof(txt), "$%.2f", openrouterusage.rem);
+        if (openrouterusage.hasbal) {
+            snprintf(txt, sizeof(txt), "$%.2f", openrouterusage.bal);
         } else {
             snprintf(txt, sizeof(txt), "$%.2f used", openrouterusage.usage);
         }
