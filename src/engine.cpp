@@ -20645,6 +20645,13 @@ static void buildprefix(Session *s, Arena scratch)
                                "its name before you start, and follow what it "
                                "says. The skills:");
             s->system = concat(&s->perm, s->system, finish(&t));
+            if (skillbyname(s->skillseen, "mempalace")) {
+                s->system = concat(&s->perm, s->system,
+                                   "\n\nUse the mempalace skill by default when "
+                                   "prior project history, decisions, user "
+                                   "preferences, or unresolved TODOs may matter, "
+                                   "and save durable decisions there afterward.");
+            }
         }
     }
     if (s->instr.len) {
