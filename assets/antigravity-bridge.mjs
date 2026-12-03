@@ -17,6 +17,12 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 
+const [nodeMajor] = process.versions.node.split(".").map(Number);
+if (nodeMajor < 18) {
+  console.error(`antigravity-bridge requires Node.js 18+ (found v${process.versions.node})`);
+  process.exit(1);
+}
+
 const PORT = Number(process.env.ACP_BRIDGE_PORT || 17843);
 const AGY = process.env.AGY ||
   [path.join(os.homedir(), "AppData/Local/agy/bin/agy.exe"), "agy"]

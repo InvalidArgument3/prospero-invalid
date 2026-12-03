@@ -9029,6 +9029,7 @@ static void editcancel(Gui *g, Arena scratch)
 }
 
 static b32 updexit(Gui *g, i64 id, i32 code);
+static b32 bridgeexit(Gui *g, i64 id, i32 code);
 static void bridgeclose(Gui *g);
 
 // The editor's records: only its exit matters.
@@ -9048,7 +9049,9 @@ static b32 drainedit(Gui *g)
         } else if (r.type == PROC_EXIT) {
             i32 code = get32(r.data);
             i32 sig  = get32(cuthead(r.data, 4));
-            any |= updexit(g, r.id, sig ? 128+sig : code<0 ? 255 : code);
+            i32 ec   = sig ? 128+sig : code<0 ? 255 : code;
+            any |= updexit(g, r.id, ec);
+            any |= bridgeexit(g, r.id, ec);
         }
     }
     return any;

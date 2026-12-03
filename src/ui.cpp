@@ -17169,12 +17169,65 @@ static u8 const bridgejs[] = {
 // opens a moment later, once node has had time to listen, and what went
 // wrong if it could not be started.
 static char bridgepage[512];
-static char bridgemsg[256];
+static char bridgemsg[512];
 static i64  bridgeopen;
 static Proc *bridgeproc;    // the process that runs it, this window's own
 static i64  bridgeseq;
+static i64  bridgeid;
 static b32  bridgestarted;  // this run has started it
 static b32  bridgeasked;    // ...once the configuration said to
+
+static Str bridgelogpath(Gui *g, Arena *a)
+{
+    return join(a, join(a, g->statedir, "antigravity-bridge"), "bridge.log");
+}
+
+static b32 bridgeexit(Gui *g, i64 id, i32 code)
+{
+    if (!bridgeproc || id != bridgeid) {
+        return 0;
+    }
+    os_procfree(g->os, bridgeproc);
+    bridgeproc    = 0;
+    bridgeid      = 0;
+    bridgestarted = 0;
+    bridgeopen    = 0;
+    Arena a   = g->frame;
+    Str   log = bridgelogpath(g, &a);
+    Read  rd  = os_read(g->os, &a, log, 16<<10);
+    Str   why = {};
+    if (rd.err == READ_OK && rd.data.len) {
+        for (Str rest = rd.data; rest.len;) {
+            Cut line = cut(rest, '\n');
+            rest = line.tail;
+            Str s = trim(line.head);
+            if (!s.len) continue;
+            if (find(s, "SyntaxError")>=0 || find(s, "Error")>=0 ||
+                    find(s, "requires Node")>=0 || find(s, "not found")>=0) {
+                why = s;
+                break;
+            }
+            if (!why.len) why = s;
+        }
+    }
+    Buf b(&a, 512);
+    print(&b, "Bridge exited (code ");
+    print(&b, (i64)code);
+    print(&b, ")");
+    if (why.len) {
+        print(&b, ": ");
+        print(&b, utf8head(why, 180));
+    }
+    if (find(rd.data, "SyntaxError")>=0 || find(rd.data, "Cannot find module 'node:")>=0) {
+        print(&b, " — requires Node.js 18+ (apt often installs an older Node)");
+    }
+    print(&b, " (see ");
+    print(&b, log);
+    print(&b, ")");
+    copystr(bridgemsg, sizeof bridgemsg, finish(&b));
+    scheddirty(&g->sched);
+    return 1;
+}
 
 static void bridgekick(Gui *g, Arena a)
 {
@@ -17254,8 +17307,7 @@ static Str bridgestart(Gui *g, Arena a, Str page)
     // its port against the next one, an update's say
     Str        cwd     = userhome(g->os, &a);
     Slice<Str> env     = guienv(g, &a);
-    Str        log     = join(&a, join(&a, g->statedir, "antigravity-bridge"),
-                              "bridge.log");
+    Str        log     = bridgelogpath(g, &a);
     Spawn sp = {};
     sp.argv     = av;
     sp.cwd      = cwd;
@@ -17263,7 +17315,7 @@ static Str bridgestart(Gui *g, Arena a, Str page)
     sp.outpath  = log;
     sp.maxbytes = 1<<16;
     sp.mbox     = g->edbox;
-    sp.id       = -((i64)1<<20) - (++bridgeseq);
+    bridgeid    = sp.id = -((i64)1<<20) - (++bridgeseq);
     bridgeproc  = os_spawn(g->os, &sp, a);
     if (!bridgeproc) {
         copystr(bridgemsg, sizeof bridgemsg,
@@ -17352,6 +17404,10 @@ static void drawantigravity(Gui *g, Arena a, Str name)
         ImGui::PushStyleColor(ImGuiCol_Text, g->pal->bad);
         ImGui::TextWrapped("%s", bridgemsg);
         ImGui::PopStyleColor();
+    } else if (bridgestarted && bridgeproc) {
+        ImGui::TextDisabled("Bridge status: running");
+    } else {
+        ImGui::TextDisabled("Bridge status: not running");
     }
     ImGui::PopTextWrapPos();
     b32 in = ImGui::SmallButton(bridgestarted ? "Open the bridge's page..."
@@ -17366,6 +17422,14 @@ static void drawantigravity(Gui *g, Arena a, Str name)
         } else {
             bridgestart(g, a, page);
         }
+    }
+    Str log = bridgelogpath(g, &a);
+    if (os_stat(g->os, a, log).type == STAT_FILE) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Open bridge log")) {
+            os_guiopenurl(g->os, a, log);
+        }
+        itemtip("Open %s", cstr0(&a, log));
     }
     if (want.len && !dir.len) {
         ImGui::SameLine();
