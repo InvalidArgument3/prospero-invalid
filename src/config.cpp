@@ -293,6 +293,9 @@ static CfgKey cfgschema[] = {
      "Role for new sessions you start, a [role] name or a built-in one "
      "(explore, general), picked at first in the new session dialog; by "
      "default none, the usual session"},
+    {"", "mode", CFG_ENUM, "build", {}, "build bypass", "general",
+     "Default mode for new sessions: build (asks as configured) or bypass "
+     "(asks nothing; only your own file can set it)"},
 
     {"endpoint", "kind", CFG_ENUM, "openai", {},
      "openai anthropic responses chatgpt copilot claude deepseek openrouter "
@@ -1468,6 +1471,8 @@ static b32 cfgownonly(CfgKey *k, Str v)
                (k->key=="trust" && cfgbool(v)==1);
     } else if (k->kind == "web") {
         return k->key=="ask" && cfgbool(v)==0;
+    } else if (!k->kind.len && k->key=="mode") {
+        return v == "bypass";
     }
     return k->kind=="remote" || k->kind=="desktop" || k->kind=="shell" ||
            k->kind=="container" || k->kind=="command" || cfgruns(k, v);

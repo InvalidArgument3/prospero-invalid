@@ -1121,6 +1121,7 @@ static void testcfgjson(Test *t)
         "//model=*\n"
         "//effort=*\n"
         "//role=*\n"
+        "//mode=build*\n"
         "endpoint/team/kind=openai*\n"
         "endpoint/team/url=https://t/@/c/team.ini:2\n"
         "endpoint/team/key=(hidden)@/c/team.ini:3!\n"

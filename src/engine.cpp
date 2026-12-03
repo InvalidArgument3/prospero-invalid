@@ -23532,6 +23532,9 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
     s->nofallback = !fall;
     s->tempask    = temp == "ask";
     s->nofolder   = nofolder;
+    if (!task.ok && trim(cfgget(e->cfg, "", "", "mode", 0))=="bypass") {
+        s->mode = MODE_BYPASS;
+    }
     for (iz i = 0; i < roots.len; i++) {
         s->roots = push(&s->perm, s->roots, clone(&s->perm, roots[i]));
     }
