@@ -1085,8 +1085,12 @@ struct GitPanel {
     i64                  diff_id;
     i64                  detail_id;
     i64                  act_id;
+    i64                  overview_at;
     b32                  stale;
     b32                  sidebar;       // 1 = left navigator shown
+    f32                  wc_split;      // Working Copy file list / diff split fraction
+    f32                  hist_split;    // History graph / detail split fraction
+    f32                  det_split;     // History detail / diff split fraction
     i32                  tab;           // 0 = Working Copy, 1 = History
     b32                  allbranches;   // 1 = --all, 0 = current branch
     b32                  inited;
@@ -2208,6 +2212,7 @@ struct Gui {
     Json              *mcptlist;   // its entries, null until they came
     char               mcptbuf[FIELD_MAX];
     Str                mcptfor;    // the name they are for (mcptbuf)
+    char               permmcp[FIELD_MAX]; // expanded MCP in Permissions pane
     i64                mcptid;
     i64                mcptat;
     b32                mcptstart;  // List tools: the next ask starts it,
@@ -6880,6 +6885,9 @@ enum : iz {
 static void gitstale(Gui *g, GuiSession *s)
 {
     s->git.stale = 1;
+    if (s == g->gitp.s) {
+        g->gitp.stale = 1;
+    }
     if (s == g->sess) {
         scheddirty(&g->sched);
     }
@@ -7092,8 +7100,9 @@ static void ongitpanel(Gui *g, GuiSession *s, i64 id, Json *j, b32 ok, Str err)
             gp->mem  = newarena(os_reserve(g->os, CHANGES_MEM));
             gp->base = gp->mem.beg;
         }
-        gp->mem.beg = gp->base;
         Arena *m    = &gp->mem;
+        Str prev_sel = gp->tab == 0 && gp->sel_path.len ? clone(&g->frame, gp->sel_path) : Str{};
+        gp->mem.beg = gp->base;
         gp->s       = s;
         gp->err     = pok ? Str{} : clone(m, perr.len ? perr : Str("git failed"));
         gp->branch   = clone(m, jsonstr(jsonget(p, "branch")));
@@ -7179,18 +7188,19 @@ static void ongitpanel(Gui *g, GuiSession *s, i64 id, Json *j, b32 ok, Str err)
         gitpanelgraph(gp->commits);
 
         // Keep selection pointers in perm/current arena valid or clear if gone
-        if (gp->tab == 0 && gp->sel_path.len) {
-            // Re-clone sel_path from m if it still exists, else clear
+        if (gp->tab == 0 && prev_sel.len) {
             b32 found = 0;
             Slice<ChangeRow> list = gp->sel_staged ? gp->staged : gp->unstaged;
             for (iz i = 0; i < list.len; i++) {
-                if (list[i].path == gp->sel_path) {
+                if (list[i].path == prev_sel) {
                     gp->sel_path = list[i].path;
                     found = 1;
                     break;
                 }
             }
-            if (!found) {
+            if (found) {
+                gitpaneldiffask(g, s, gp->sel_path, {}, gp->sel_staged, gp->sel_untracked);
+            } else {
                 gp->sel_path = {};
             }
         }
@@ -7288,6 +7298,7 @@ static void gitpanelask(Gui *g, GuiSession *s)
         putstrkey(&w.json, "filter", Str{(u8 *)gp->filter, (iz)__builtin_strlen(gp->filter)});
     }
     gp->overview_id = g->nextid;
+    gp->overview_at = os_time(g->os);
     gp->stale       = 0;
     cmdsend(g, &w, a);
 }
@@ -13072,15 +13083,21 @@ static void guigit(Gui *g)
     b32         refocused = focused && !g->gitfocused;
     g->gitfocused   = focused;
     g->gitpane      = pane;
-    if (s && g->gitshown && (refocused || !g->gitpanelpane || g->gitp.s != s || g->gitp.stale)) {
-        gitpanelask(g, s);
+    i64 now = os_time(g->os);
+    if (s && g->gitshown) {
+        b32 poll = focused && !g->gitp.overview_id && now - g->gitp.overview_at >= 3000;
+        if (refocused || !g->gitpanelpane || g->gitp.s != s || g->gitp.stale || poll) {
+            gitpanelask(g, s);
+        }
+        if (focused) {
+            schedat(&g->sched, g->sched.now + 3000*1000, DUE_APP);
+        }
     }
     g->gitpanelpane = g->gitshown;
     if (!s || s->gone || g->quitting || !hostcap(s->host, "git") || !hostlive(g, s)) {
         return;
     }
     Changes *c    = &g->changes;
-    i64      now  = os_time(g->os);
     i64      busy = c->id && c->id!=s->git.id ? c->sent : 0;
     GitNext  n    = gitnext(&s->git, pane, c->s==s, busy, now);
     if (n.wake) {

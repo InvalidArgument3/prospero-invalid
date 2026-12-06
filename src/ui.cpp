@@ -2004,7 +2004,8 @@ static b32 iconbutton(char const *label, b32 on = 0)
     if (on) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
     }
-    b32 r = ImGui::Button(label, v2(iconw(), 0));
+    f32 w = ImGui::CalcTextSize(label, 0, true).x + 2*ImGui::GetStyle().FramePadding.x;
+    b32 r = ImGui::Button(label, v2(w > iconw() ? w : iconw(), 0));
     if (on) {
         ImGui::PopStyleColor();
     }
@@ -2022,7 +2023,8 @@ static b32 togglebutton(Gui *g, char const *label, b32 on)
     ImGui::PushStyleColor(ImGuiCol_Button, on ? p->btnon : 0);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, on ? p->btnonhover : p->rowhover);
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, on ? p->btnonhover : p->rowpress);
-    b32 r = ImGui::Button(label, v2(iconw(), 0));
+    f32 w = ImGui::CalcTextSize(label, 0, true).x + 2*ImGui::GetStyle().FramePadding.x;
+    b32 r = ImGui::Button(label, v2(w > iconw() ? w : iconw(), 0));
     ImGui::PopStyleColor(4);
     return r;
 }
@@ -10488,7 +10490,8 @@ static b32 rowicon(Gui *g, char const *label, Str why)
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, p->rowpress);
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, p->selrow);
     ImGui::BeginDisabled(why.len > 0);
-    b32 r = ImGui::Button(label, v2(iconw(), 0));
+    f32 w = ImGui::CalcTextSize(label, 0, true).x + 2*ImGui::GetStyle().FramePadding.x;
+    b32 r = ImGui::Button(label, v2(w > iconw() ? w : iconw(), 0));
     ImGui::EndDisabled();
     ImGui::PopStyleColor(4);
     return r;
@@ -12678,6 +12681,37 @@ static void drawgitgraphcell(Gui *g, GitCommit *c, f32 rowh)
 
 // The Git pane: SourceGit-inspired repository view (navigator, working copy,
 // commit graph + history, commit detail, and diff viewer).
+// Draggable split line between two Git panes; adjusts *frac in [minpx/total, 1-minpx/total].
+static void gitsplitter(Gui *g, char const *id, b32 horiz, f32 *frac, f32 total, f32 minpx)
+{
+    f32 thick = 6.0f * g->scale;
+    ImVec2 sz = horiz ? v2(thick, -1) : v2(-1, thick);
+    ImGui::InvisibleButton(id, sz);
+    b32 hov = ImGui::IsItemHovered();
+    b32 act = ImGui::IsItemActive();
+    if (hov || act) {
+        ImGui::SetMouseCursor(horiz ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_ResizeNS);
+    }
+    if (act && total > 2*minpx) {
+        f32 delta = horiz ? ImGui::GetIO().MouseDelta.x : ImGui::GetIO().MouseDelta.y;
+        f32 lo    = minpx / total;
+        f32 hi    = 1.0f - lo;
+        *frac    += delta / total;
+        if (*frac < lo) *frac = lo;
+        if (*frac > hi) *frac = hi;
+    }
+    ImVec2 p0 = ImGui::GetItemRectMin();
+    ImVec2 p1 = ImGui::GetItemRectMax();
+    u32 col   = (hov || act) ? g->pal->accent : ImGui::GetColorU32(ImGuiCol_Border);
+    if (horiz) {
+        f32 x = (p0.x + p1.x) * 0.5f;
+        ImGui::GetWindowDrawList()->AddLine(v2(x, p0.y), v2(x, p1.y), col, (hov || act) ? 2.0f : 1.0f);
+    } else {
+        f32 y = (p0.y + p1.y) * 0.5f;
+        ImGui::GetWindowDrawList()->AddLine(v2(p0.x, y), v2(p1.x, y), col, (hov || act) ? 2.0f : 1.0f);
+    }
+}
+
 static void drawgit(Gui *g)
 {
     GuiSession *s   = g->sess;
@@ -12688,6 +12722,9 @@ static void drawgit(Gui *g)
         gp->inited      = 1;
         gp->sidebar     = 1;
         gp->allbranches = 1;
+        gp->wc_split    = 0.42f;
+        gp->hist_split  = 0.50f;
+        gp->det_split   = 0.38f;
     }
 
     Str       why  = s ? hostwhy(g, s, "git") : Str("No session");
@@ -12708,10 +12745,11 @@ static void drawgit(Gui *g)
     b32 busy = gp->act_id != 0 || gp->overview_id != 0;
 
     // 1. Top Toolbar
-    if (ImGui::Button(gp->sidebar ? "<" : ">")) {
+    if (togglebutton(g, "Workspace", gp->sidebar)) {
         gp->sidebar = !gp->sidebar;
     }
-    itemtip(gp->sidebar ? "Hide repository sidebar" : "Show repository sidebar");
+    itemtip(gp->sidebar ? "Hide Workspace sidebar (branches, tags, stashes)"
+                        : "Show Workspace sidebar (branches, tags, stashes)");
     ImGui::SameLine();
 
     Str bname = gp->branch.len ? gp->branch : w->branch;
@@ -12974,8 +13012,11 @@ static void drawgit(Gui *g)
 
         if (gp->tab == 0) {
             // Working Copy View (SourceGit WorkingCopy)
-            f32 listw = wide ? avail.x * 0.42f : avail.x;
-            f32 listh = wide ? 0.0f : avail.y * 0.50f;
+            f32 splith = 6.0f * g->scale;
+            f32 gap    = ImGui::GetStyle().ItemSpacing.x;
+            f32 span   = wide ? avail.x - splith - 2*gap : avail.y - splith - 2*ImGui::GetStyle().ItemSpacing.y;
+            f32 listw  = wide ? span * gp->wc_split : avail.x;
+            f32 listh  = wide ? 0.0f : span * gp->wc_split;
             if (ImGui::BeginChild("##gitwc", v2(listw, listh))) {
                 f32 commith = 110.0f * g->scale;
                 if (ImGui::BeginChild("##gitfiles", v2(0, -commith), ImGuiChildFlags_Borders)) {
@@ -13077,6 +13118,8 @@ static void drawgit(Gui *g)
             ImGui::EndChild();
 
             if (wide) ImGui::SameLine();
+            gitsplitter(g, "##gitwcsplit", wide, &gp->wc_split, span, 100.0f * g->scale);
+            if (wide) ImGui::SameLine();
             if (ImGui::BeginChild("##gitwcdiff", v2(0, 0))) {
                 drawgitdiff(g);
             }
@@ -13097,7 +13140,9 @@ static void drawgit(Gui *g)
                 gitpanelask(g, s);
             }
 
-            f32 graphh = gp->sel_oid.len ? avail.y * 0.50f : 0.0f;
+            f32 vgap   = ImGui::GetStyle().ItemSpacing.y;
+            f32 hspan  = avail.y - 40.0f * g->scale;
+            f32 graphh = gp->sel_oid.len ? hspan * gp->hist_split : 0.0f;
             ImGuiTableFlags tflags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
                                      ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_BordersInnerV;
             if (ImGui::BeginTable("##gitgraph", 4, tflags, v2(0, graphh))) {
@@ -13149,9 +13194,11 @@ static void drawgit(Gui *g)
             }
 
             if (gp->sel_oid.len) {
-                ImGui::Separator();
-                f32 detw = wide ? avail.x * 0.38f : avail.x;
-                f32 deth = wide ? 0.0f : avail.y * 0.22f;
+                gitsplitter(g, "##githistsplit", 0, &gp->hist_split, hspan, 80.0f * g->scale);
+                f32 gap  = ImGui::GetStyle().ItemSpacing.x;
+                f32 dspan = wide ? avail.x - 6.0f*g->scale - 2*gap : ImGui::GetContentRegionAvail().y - 6.0f*g->scale - 2*vgap;
+                f32 detw = wide ? dspan * gp->det_split : avail.x;
+                f32 deth = wide ? 0.0f : dspan * 0.35f;
                 if (ImGui::BeginChild("##gitdetail", v2(detw, deth), ImGuiChildFlags_Borders)) {
                     if (gp->detail_id) {
                         ImGui::TextDisabled("Loading commit\xe2\x80\xa6");
@@ -13183,6 +13230,8 @@ static void drawgit(Gui *g)
                     }
                 }
                 ImGui::EndChild();
+                if (wide) ImGui::SameLine();
+                gitsplitter(g, "##gitdetsplit", wide, &gp->det_split, dspan, 100.0f * g->scale);
                 if (wide) ImGui::SameLine();
                 if (ImGui::BeginChild("##gitcdiff", v2(0, 0))) {
                     drawgitdiff(g);
@@ -15252,6 +15301,21 @@ static PermRow *permrow(Perms *p, Str kind, Str name, Str host = {})
     return 0;
 }
 
+// Wrapped description and parameters for one MCP tool.
+static void drawmcptoolinfo(Gui *g, Arena &a, Str desc, Str prm)
+{
+    ImGui::PushTextWrapPos(0);
+    if (desc.len) {
+        ImGui::PushStyleColor(ImGuiCol_Text, g->pal->dim);
+        text(desc);
+        ImGui::PopStyleColor();
+    }
+    if (prm.len) {
+        ImGui::TextDisabled("Parameters: %s", cstr0(&a, prm));
+    }
+    ImGui::PopTextWrapPos();
+}
+
 // A checkbox of the pane, named for a tool: whether it was clicked.
 static b32 permcheck(Gui *g, char const *label, b32 on, Str name)
 {
@@ -15476,13 +15540,66 @@ static void drawperms(Gui *g)
     ImGui::SeparatorText("MCP servers");
     b32 anymcp = 0;
     for (iz i = 0; i < p->mcp.len; i++) {
-        Str every = concat(&a, "mcp__", p->mcp[i]);
+        Str srv   = p->mcp[i];
+        Str every = concat(&a, "mcp__", srv);
         b32 on    = permrow(p, "mcp", every) != 0;
         ImGui::PushID((i32)i);
-        if (permcheck(g, cstr0(&a, p->mcp[i]), on, concat(&a, "perm mcp ", p->mcp[i]))) {
-            guigrantkind(g, s, "mcp", p->mcp[i], {}, !on);
+        if (permcheck(g, "##on", on, concat(&a, "perm mcp ", srv))) {
+            guigrantkind(g, s, "mcp", srv, {}, !on);
         }
         itemtip("Every tool of this server, without asking");
+        ImGui::SameLine();
+        b32 open = srv == Str(g->permmcp);
+        ImGui::SetNextItemOpen(open, ImGuiCond_Always);
+        b32 node = ImGui::TreeNodeEx(cstr0(&a, srv),
+                                     ImGuiTreeNodeFlags_NoTreePushOnOpen |
+                                     ImGuiTreeNodeFlags_SpanAvailWidth);
+        if (ImGui::IsItemToggledOpen()) {
+            if (open) {
+                g->permmcp[0] = 0;
+            } else {
+                iz n = srv.len < FIELD_MAX - 1 ? srv.len : FIELD_MAX - 1;
+                copybytes(g->permmcp, srv.data, n);
+                g->permmcp[n] = 0;
+            }
+        }
+        if (node) {
+            ImGui::Indent();
+            if (hostcan(g->main, "mcp.auth")) {
+                mcptlisting(g, srv);
+            }
+            b32 any = 0;
+            for (Json *es = g->mcptlist ? g->mcptlist->child : 0; es; es = es->next) {
+                if (jsonstr(jsonget(es, "name")) != srv) {
+                    continue;
+                }
+                for (Json *t = jsonget(es, "toollist")->child; t; t = t->next) {
+                    Arena tmp  = a;
+                    Str   tool = jsonstr(jsonget(t, "tool"));
+                    Str   desc = jsonstr(jsonget(t, "desc"));
+                    Str   prm  = jsonstr(jsonget(t, "params"));
+                    text(tool);
+                    if (jsonflag(jsonget(t, "ro"), 0)) {
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("read-only");
+                    }
+                    if (desc.len || prm.len) {
+                        ImGui::Indent();
+                        drawmcptoolinfo(g, tmp, desc, prm);
+                        ImGui::Unindent();
+                    }
+                    any = 1;
+                }
+            }
+            if (!any) {
+                if (g->mcptfor == srv && g->mcptid) {
+                    ImGui::TextDisabled("Listing...");
+                } else {
+                    ImGui::TextDisabled("No tools listed (open Settings > MCP to start).");
+                }
+            }
+            ImGui::Unindent();
+        }
         ImGui::PopID();
         anymcp = 1;
     }
@@ -16996,7 +17113,6 @@ static void drawmcptools(Gui *g, Arena a, Str name, Json *m)
                 }
             }
             ImGui::SameLine();
-            ImGui::AlignTextToFramePadding();
             Buf tb(&tmp, 256);
             print(&tb, desc);
             if (prm.len) {
@@ -17005,7 +17121,9 @@ static void drawmcptools(Gui *g, Arena a, Str name, Json *m)
                 print(&tb, prm);
             }
             Str tip = finish(&tb);
-            text(tool);
+            ImGuiTreeNodeFlags tflags = ImGuiTreeNodeFlags_NoTreePushOnOpen |
+                                        (tip.len ? 0 : ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoAutoOpenOnLog);
+            b32 det = ImGui::TreeNodeEx(cstr0(&tmp, tool), tflags);
             if (tip.len) {
                 itemtip("%s", cstr0(&tmp, tip));
             }
@@ -17019,11 +17137,16 @@ static void drawmcptools(Gui *g, Arena a, Str name, Json *m)
                 Str note = concat(&tmp, "not offered: ", why);
                 textfit(tmp, note, ImGui::GetContentRegionAvail().x, 0);
                 ImGui::PopStyleColor();
-            } else if (desc.len) {
+            } else if (!det && desc.len) {
                 ImGui::SameLine();
                 Str head = cut(desc, '\n').head;
                 textfit(tmp, head, ImGui::GetContentRegionAvail().x,
                         ImGui::GetColorU32(ImGuiCol_TextDisabled), tip);
+            }
+            if (det && tip.len) {
+                ImGui::Indent();
+                drawmcptoolinfo(g, tmp, desc, prm);
+                ImGui::Unindent();
             }
             ImGui::PopID();
         }
